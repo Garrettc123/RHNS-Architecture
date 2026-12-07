@@ -16,15 +16,19 @@ class MemoryController:
         self.semantic = KnowledgeGraph()
 
     def observe(self, content: Any, relevance: float = 1.0, source: str = "input"):
-        self.working.push(content, relevance=relevance, source=source)
-        evicted = self.working.flush_cold(threshold=0.25)
-        for slot in evicted:
-            self.episodic.record(
-                action="evict_from_working",
-                observation=str(slot.content),
-                outcome="archived",
-                metadata={"source": slot.source, "relevance": slot.relevance}
-            )
+        overflow = self.working.push(content, relevance=relevance, source=source)
+        for slot in overflow:
+            self._archive(slot, action="evict_overflow_from_working")
+        for slot in self.working.flush_cold(threshold=0.25):
+            self._archive(slot, action="evict_from_working")
+
+    def _archive(self, slot, action: str):
+        self.episodic.record(
+            action=action,
+            observation=str(slot.content),
+            outcome="archived",
+            metadata={"source": slot.source, "relevance": slot.relevance}
+        )
 
     def consolidate(self, predicates: List[MRLPredicate]):
         for pred in predicates:
