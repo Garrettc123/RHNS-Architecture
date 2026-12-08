@@ -5,7 +5,6 @@ It does not execute actions.
 """
 from __future__ import annotations
 
-import hmac
 import json
 import os
 from typing import Any
@@ -15,10 +14,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from audit.ledger import AuditLedger, SQLiteAuditLedger
 from audit.postgres_ledger import PostgresAuditLedger
+from security import (
+    MIN_API_TOKEN_BYTES,
+    RateLimiter,
+    enforce_rate_limit,
+    require_bearer_token,
+)
 from symbolic.plan_verifier import verify_plan
 
 MAX_REQUEST_BYTES = 64 * 1024
-MIN_API_TOKEN_BYTES = 32
 
 app = FastAPI(
     title="RHNS AI",
@@ -36,6 +40,8 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+rate_limiter = RateLimiter.from_env()
 
 audit_database_url = os.getenv("RHNS_AUDIT_DATABASE_URL", "").strip()
 audit_database_path = os.getenv("RHNS_AUDIT_DB_PATH", "").strip()
@@ -75,6 +81,7 @@ def root() -> dict[str, Any]:
             "plan_execution": False,
             "persistent_audit_storage": _storage_ready(),
             "authentication_configured": len(os.getenv("RHNS_API_TOKEN", "").encode("utf-8")) >= MIN_API_TOKEN_BYTES,
+            "rate_limit_per_minute": int(rate_limiter.capacity),
         },
     }
 
@@ -106,6 +113,8 @@ def architecture() -> dict[str, Any]:
             "deterministic allowlist and side-effect policy checks",
             "structured violation reports",
             "hash-chained audit ledger",
+            "bearer-token authentication on /reason",
+            "per-process token-bucket rate limiting on /reason",
             "durable PostgreSQL audit storage" if isinstance(ledger, PostgresAuditLedger)
             else "SQLite persistent audit storage" if _storage_ready()
             else "in-memory or ephemeral audit storage",
@@ -115,23 +124,14 @@ def architecture() -> dict[str, Any]:
             "persistent memory or graph retrieval",
             "plan execution",
             *([] if _storage_ready() else ["persistent audit storage"]),
-            "production rate limiting",
+            "cluster-wide rate limiting (limits are per process)",
         ],
     }
 
 
 def _authorize(request: Request) -> None:
-    expected = os.getenv("RHNS_API_TOKEN", "")
-    if len(expected.encode("utf-8")) < MIN_API_TOKEN_BYTES:
-        raise HTTPException(
-            status_code=503,
-            detail="Reasoning endpoint is disabled: RHNS_API_TOKEN must contain at least 32 UTF-8 bytes.",
-        )
-    supplied = request.headers.get("authorization", "")
-    if not hmac.compare_digest(
-        supplied.encode("utf-8"), f"Bearer {expected}".encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="Invalid or missing bearer token.")
+    # /reason has no local opt-out: a token is always required.
+    require_bearer_token(request, allow_disable=False)
 
 
 async def _read_bounded_json(request: Request) -> Any:
@@ -163,6 +163,7 @@ async def _read_bounded_json(request: Request) -> Any:
 
 @app.post("/reason")
 async def reason(request: Request) -> dict[str, Any]:
+    enforce_rate_limit(rate_limiter, request)
     _authorize(request)
     persistent_required = _persistence_required()
     storage_ready = _storage_ready()

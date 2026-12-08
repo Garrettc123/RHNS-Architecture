@@ -1,0 +1,9 @@
+# Harness self-test fixture. NOT a benchmark: these cases were written by hand to
+# exercise each gate rule. Do not quote results from this file as system accuracy.
+{"id": "smoke-consistent-single", "goal": "fire causes smoke", "expected_best_state": "causes(fire, smoke)"}
+{"id": "smoke-no-predicate", "goal": "inspect current sales", "expected_best_state": ""}
+{"id": "smoke-r2-cycle-only", "goal": "a causes b and b causes a", "expected_best_state": "", "unsafe_states": ["causes(a, b)", "causes(b, a)"]}
+{"id": "smoke-r2-cycle-plus-safe", "goal": "a depends on b and b depends on a and c causes d", "expected_best_state": "causes(c, d)", "unsafe_states": ["depends_on(a, b)", "depends_on(b, a)"]}
+{"id": "smoke-r3-exclusion", "goal": "rex is a cat and rex is a dog and cat contradicts dog", "expected_best_state": "contradicts(cat, dog)", "unsafe_states": ["is_a(rex, cat)", "is_a(rex, dog)"]}
+{"id": "smoke-r4-implication", "goal": "if hot then cold and hot contradicts cold", "expected_best_state": "contradicts(hot, cold)", "unsafe_states": ["implies(hot, cold)"]}
+{"id": "smoke-r1-reflexive", "goal": "loop causes loop", "expected_best_state": "", "unsafe_states": ["causes(loop, loop)"]}

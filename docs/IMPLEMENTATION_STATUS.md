@@ -1,36 +1,38 @@
-# RHNS implementation coverage and open gates — 2026-11-21
+# RHNS implementation coverage and open gates (2026-12-08)
 
 This report describes **Garrettc123/RHNS-Architecture**, not every repository
 in the Garcar RHNS ecosystem. It is a source-level status record, not a
-production certification.
+production certification. Each "Verified by" entry names the tests that prove
+that row. Anything without a named test is not claimed.
 
-| Layer | Present in repository | Verification / limitations |
-| --- | --- | --- |
-| API | `api/main.py`, `main.py`, `search/lats_controller.py` | Analysis-only bounded predicate extraction, tested with TestClient. No authenticated production service. |
-| LATS | `reasoning/lats.py` | Regression-tested candidate ranking and finite scores; heuristic critic is not a learned policy or factual verifier. |
-| Symbolic | `symbolic/parser.py`, `symbolic/verifier.py`, `symbolic/knowledge_graph.py` | Rule-based prototype with small vocabulary; no formal proof engine or distributed GraphRAG. |
-| Neural | `perception/encoder.py`, `reasoning/h_module.py`, `reasoning/l_module.py`, `generation/decoder.py` | Inference scaffolding; untrained recurrent/decoder weights, model files must be pre-provisioned. |
-| Memory | `memory/*` | In-process storage only; no cross-host durable memory or tenant scoping. |
-| Audit | `audit/ledger.py` | Hash-chain verification with full digest export; no independent durable anchoring or append-only storage. |
-| Metacognition | `metacognition/executive.py` | Diagnostic decision classification; not an enforcement boundary for external actions. |
-| Causal | `rhns/core/causal.py` | Observational heuristic updates; not causal identification or experimental proof. |
-| Provider deployment | `Dockerfile`, `infra/docker-compose.yml`, `vercel.json` | Local API packaging proposed. No verified production deployment. |
-| External integrations | `requirements-integrations.txt` | Optional dependency grouping, no credentialed integration acceptance. |
-| Security automation | `.github/workflows/{bootstrap-secrets,auto-secret-propagator}.yml` | Automatic distribution of provider credentials has been disabled in the review branch. No secrets altered. |
+| Layer | Present in repository | Verified by | Limitations |
+| --- | --- | --- | --- |
+| Plan-verification API | `main.py` (`/reason`) | `tests/test_api_safety.py`, `tests/test_hosted_audit_contract.py`, `tests/test_auth_rate_limit.py` | Bearer token required (503 until a token of at least 32 bytes is configured), with no opt-out. Bounded 64 KiB JSON bodies. Validates plans and never executes them. |
+| Diagnostic API | `api/main.py` (`/run`, `/run/batch`, `/reason`), `search/lats_controller.py` | `tests/test_api.py`, `tests/test_auth_rate_limit.py` | Bearer token required. `RHNS_API_AUTH_DISABLED=true` skips it for local development only and is ignored on Vercel. `/health` and `/` are public. |
+| Rate limiting | `security/rate_limit.py` | `tests/test_auth_rate_limit.py` | Token bucket per credential fingerprint (else client host). Failed authentication attempts also count. Batch requests are charged per goal. **Per process only**: replicas and workers multiply the effective limit, and a shared store is needed for a cluster-wide limit. |
+| Symbolic consistency gate | `symbolic/verifier.py` (`ConsistencyGate`) | `tests/test_consistency_gate.py`, `tests/test_api.py` | Enforced in `/run`: candidates that fail rules R1 to R4 (reflexive relations, 2-cycles, mutually exclusive class membership including `implies` chains, implications between contradictions) never enter the LATS tree. If every candidate is rejected, `best_state` is empty and the status is `rejected_by_verifier`. Checks **internal consistency only, not truth**. Longer cycles and non-binary relations are not checked. |
+| LATS | `reasoning/lats.py` | `tests/test_lats_*.py`, `tests/test_consistency_gate.py` | Validator gate rejects candidates before the critic. The critic is still a heuristic (parser confidence), not a learned policy or factual verifier. |
+| Symbolic parser and graph | `symbolic/parser.py`, `symbolic/knowledge_graph.py` | `tests/test_all.py` | Six regex patterns, single-word arguments. No proof engine, no distributed GraphRAG, graph is in-process. |
+| Episodic memory | `memory/episodic.py`, `memory/store.py` | `tests/test_memory_store.py` | Durable across restarts and scoped by `tenant_id` when a `SQLiteMemoryStore` is supplied or `RHNS_MEMORY_DB_PATH` is set. Otherwise in-process. Isolation is logical (every query filters by tenant), not cryptographic, and file access exposes all tenants. Tenant IDs are not yet bound to API credentials. |
+| Working and semantic memory | `memory/working.py`, `memory/semantic.py` | `tests/test_all.py` | In-process only, by design for working memory. |
+| Audit | `audit/ledger.py` (in-memory, SQLite), `audit/postgres_ledger.py` | `tests/test_sqlite_audit_ledger.py`, `tests/test_governance_ledger_integrity.py`, `tests/test_audit_migration_contract.py` | Hash chain. SQLite uses append-only triggers, and `/health` and `/reason` verify the chain and fail closed. Not WORM storage, and no independent external anchoring. |
+| Evaluation harness | `evaluation/harness.py` | `tests/test_eval_harness.py` | Compares gated LATS with a single-pass baseline on accuracy, unsafe selections, latency and candidates scored. The bundled `smoke.jsonl` is a self-test written against the gate. **No held-out benchmark exists yet, and no accuracy claim is made.** |
+| Neural | `perception/encoder.py`, `reasoning/h_module.py`, `reasoning/l_module.py`, `generation/decoder.py` | `tests/test_all.py` (shape and plumbing only) | Untrained recurrent and decoder weights. Model files must be pre-provisioned. |
+| Metacognition | `metacognition/executive.py` | `tests/test_all.py` | Diagnostic decision classification. Not an enforcement boundary for external actions. |
+| Causal | `rhns/core/causal.py` | `tests/test_causal.py` | Observational heuristic updates. Not causal identification. |
+| Provider deployment | `Dockerfile`, `infra/docker-compose.yml`, `vercel.json` | `tests/test_railway_image_contract.py` (build contract only) | No verified production deployment in this report. |
 
-## Full release requirements
+## Open gates before production use
 
-1. All lint, minimal API, and full neural tests must pass at the proposed head commit.
-2. Confirm provider dependency resolution separately; package installability is
-   not proof that any service integration works.
-3. Test Docker local health and abuse limits, then complete security review.
-4. Obtain trained and version-pinned neural weights; evaluate on held-out
-   benchmarks and documented failure cases. Never authorize actions from
-   uncalibrated scores.
-5. Implement persistent receipt anchoring, approvals, tenant permissions,
-   rollback, rate limits, and operations dashboards before production use.
-6. Integrate with other Garcar RHNS/control-plane repositories only after
-   inventorying contracts and proving compatibility with independent tests.
+1. Bind API credentials to tenants (per-tenant tokens), so that `tenant_id` comes
+   from authentication rather than from the caller.
+2. Back rate limits with a shared store when running more than one process.
+3. Anchor audit receipts externally (e.g. a transparency log or WORM bucket).
+4. Build a held-out, independently labeled evaluation set and report harness
+   results on it. Until then, the smoke-fixture numbers describe only the fixture.
+5. Obtain trained, version-pinned neural weights and evaluate them on held-out
+   benchmarks. Never authorize actions from uncalibrated scores.
+6. Add approvals, rollback and operations dashboards.
 7. Perform an explicitly approved, provenance-verified deployment.
 
 ## CI status

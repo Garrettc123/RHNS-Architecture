@@ -4,18 +4,22 @@ import logging
 import os
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from search.lats_controller import LATSController
+from security import RateLimiter, enforce_rate_limit, require_bearer_token
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="RHNS Symbolic Diagnostic API",
-    description="Local, read-only symbolic extraction and bounded LATS ranking. Not an autonomous executor.",
-    version="2.1.0",
+    description=(
+        "Local, read-only symbolic extraction, fail-closed consistency gate and "
+        "bounded LATS ranking. Not an autonomous executor."
+    ),
+    version="2.2.0",
 )
 
 allowed_origins = [
@@ -27,10 +31,17 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 _controller = LATSController()
+rate_limiter = RateLimiter.from_env()
+
+
+def _guard(request: Request, cost: int = 1) -> None:
+    """Rate-limit first (so failed auth attempts are also bounded), then authenticate."""
+    enforce_rate_limit(rate_limiter, request, cost)
+    require_bearer_token(request, allow_disable=True)
 
 
 class RunRequest(BaseModel):
@@ -38,11 +49,17 @@ class RunRequest(BaseModel):
     schema: Literal["general_reasoning"] = "general_reasoning"
 
 
+class Rejection(BaseModel):
+    state: str
+    reason: str
+
+
 class RunResponse(BaseModel):
     frame_id: str
     verifier_status: str
     operator_history: list[str]
     subgoal_stack: list[str]
+    rejected: list[Rejection]
     reward: float
     depth_reached: int
     tree_size: int
@@ -54,10 +71,16 @@ class RunResponse(BaseModel):
 def root():
     return {
         "system": "RHNS",
-        "version": "2.1.0",
+        "version": app.version,
         "mode": "analysis_only",
-        "capabilities": ["predicate_extraction", "bounded_lats_ranking"],
+        "capabilities": [
+            "predicate_extraction",
+            "symbolic_consistency_gate",
+            "bounded_lats_ranking",
+        ],
         "external_execution": False,
+        "authentication": "bearer_token",
+        "rate_limit_per_minute": int(rate_limiter.capacity),
     }
 
 
@@ -77,14 +100,17 @@ def _diagnose(goal: str, schema: str = "general_reasoning") -> RunResponse:
 
 
 @app.post("/run", response_model=RunResponse)
-def run_agent(request: RunRequest):
-    return _diagnose(request.goal, request.schema)
+def run_agent(body: RunRequest, request: Request):
+    _guard(request)
+    return _diagnose(body.goal, body.schema)
 
 
 @app.post("/run/batch")
-def run_batch(goals: list[str]):
+def run_batch(goals: list[str], request: Request):
     if not 1 <= len(goals) <= 20:
         raise HTTPException(status_code=422, detail="batch must contain 1 to 20 goals")
+    # Each goal is charged against the caller's rate limit.
+    _guard(request, cost=len(goals))
     return {
         "results": [_diagnose(goal).model_dump() for goal in goals],
         "count": len(goals),
@@ -92,8 +118,10 @@ def run_batch(goals: list[str]):
 
 
 @app.post("/reason")
-def reason(goal: str = Query(min_length=1, max_length=2000), context: str | None = None):
+def reason(request: Request, goal: str = Query(min_length=1, max_length=2000),
+           context: str | None = None):
     """Legacy query interface. Context is returned, not silently interpreted."""
+    _guard(request)
     return {
         "goal_received": goal,
         "context": context,

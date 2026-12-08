@@ -1,19 +1,36 @@
 # memory/controller.py
-from memory.working import WorkingMemory
+import os
+from typing import Any, List, Optional
+
 from memory.episodic import EpisodicMemory
+from memory.store import SQLiteMemoryStore
+from memory.working import WorkingMemory
 from symbolic.knowledge_graph import KnowledgeGraph
 from symbolic.parser import MRLPredicate
-from typing import Any, List
+
 
 class MemoryController:
     """
     MemGPT-style tiered memory controller.
     Governs promotion, eviction, and consolidation across all memory tiers.
+
+    Working memory is deliberately process-local scratch space. Episodic memory
+    is durable and tenant-scoped when a ``SQLiteMemoryStore`` is supplied (or
+    ``RHNS_MEMORY_DB_PATH`` is set); otherwise it is in-process only.
+    Semantic memory (the knowledge graph) is still in-process only.
     """
-    def __init__(self):
+    def __init__(self, store: Optional[SQLiteMemoryStore] = None,
+                 tenant_id: str = "default"):
+        if store is None:
+            path = os.getenv("RHNS_MEMORY_DB_PATH", "").strip()
+            store = SQLiteMemoryStore(path) if path else None
         self.working = WorkingMemory(capacity=16)
-        self.episodic = EpisodicMemory()
+        self.episodic = EpisodicMemory(store=store, tenant_id=tenant_id)
         self.semantic = KnowledgeGraph()
+
+    @property
+    def tenant_id(self) -> str:
+        return self.episodic.tenant_id
 
     def observe(self, content: Any, relevance: float = 1.0, source: str = "input"):
         self.working.push(content, relevance=relevance, source=source)
