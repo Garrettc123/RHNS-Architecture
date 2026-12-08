@@ -16,7 +16,6 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
     monkeypatch.setenv("RHNS_API_TOKEN", TOKEN)
-    monkeypatch.delenv("RHNS_API_AUTH_DISABLED", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
     api_main.rate_limiter.reset()
     main.rate_limiter.reset()
@@ -94,13 +93,57 @@ def test_run_disabled_without_configured_token(monkeypatch):
     assert response.status_code == 503
 
 
-def test_local_auth_opt_out_ignored_on_vercel(monkeypatch):
-    monkeypatch.delenv("RHNS_API_TOKEN", raising=False)
+def test_there_is_no_auth_opt_out(monkeypatch):
     monkeypatch.setenv("RHNS_API_AUTH_DISABLED", "true")
     client = TestClient(api_main.app)
-    assert client.post("/run", json={"goal": "fire causes smoke"}).status_code == 200
-    monkeypatch.setenv("VERCEL", "1")
+    assert client.post("/run", json={"goal": "fire causes smoke"}).status_code == 401
+    monkeypatch.delenv("RHNS_API_TOKEN")
     assert client.post("/run", json={"goal": "fire causes smoke"}).status_code == 503
+
+
+def test_bearer_scheme_is_case_insensitive():
+    client = TestClient(api_main.app)
+    for scheme in ("bearer", "BEARER", "BeArEr"):
+        response = client.post("/run", json={"goal": "fire causes smoke"},
+                               headers={"Authorization": f"{scheme} {TOKEN}"})
+        assert response.status_code == 200, scheme
+    for header in (f"Basic {TOKEN}", TOKEN, "Bearer", f"Bearer{TOKEN}"):
+        assert client.post("/run", json={"goal": "x"},
+                           headers={"Authorization": header}).status_code == 401, header
+
+
+def test_oversized_bodies_rejected_before_parsing_or_auth():
+    client = TestClient(api_main.app)
+    big = "a" * (api_main.MAX_REQUEST_BYTES + 1)
+    # No credentials at all: the size cap still answers first, with 413 not 401.
+    assert client.post("/run", content=big, headers={"content-type": "application/json"}).status_code == 413
+
+    def chunked():
+        for _ in range(api_main.MAX_REQUEST_BYTES // 1024 + 2):
+            yield b" " * 1024
+
+    assert client.post("/run", content=chunked(), headers={"content-type": "application/json"}).status_code == 413
+
+
+def test_batch_items_and_reason_context_are_bounded():
+    client = TestClient(api_main.app, headers=AUTH)
+    assert client.post("/run/batch", json=["a" * 2001]).status_code == 422
+    assert client.post("/reason", params={"goal": "g", "context": "c" * 2001}).status_code == 422
+
+
+def test_openapi_declares_bearer_security():
+    spec = TestClient(api_main.app).get("/openapi.json").json()
+    assert spec["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
+    for path in ("/run", "/run/batch", "/reason"):
+        assert spec["paths"][path]["post"]["security"] == [{"HTTPBearer": []}], path
+    main_spec = TestClient(main.app).get("/openapi.json").json()
+    assert main_spec["paths"]["/reason"]["post"]["security"] == [{"HTTPBearer": []}]
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5])
+def test_invalid_max_clients_rejected(value):
+    with pytest.raises(ValueError):
+        RateLimiter(per_minute=1, max_clients=value)
 
 
 def test_health_and_root_stay_public():
@@ -155,8 +198,11 @@ def test_main_reason_has_no_auth_opt_out(monkeypatch):
     assert response.status_code == 503
 
 
-def test_main_root_reports_rate_limit():
-    assert main.root()["capabilities"]["rate_limit_per_minute"] >= 1
+def test_roots_report_the_configured_rate_limit(monkeypatch):
+    monkeypatch.setattr(main, "rate_limiter", RateLimiter(per_minute=7))
+    monkeypatch.setattr(api_main, "rate_limiter", RateLimiter(per_minute=13))
+    assert main.root()["capabilities"]["rate_limit_per_minute"] == 7
+    assert TestClient(api_main.app).get("/").json()["rate_limit_per_minute"] == 13
 
 
 def test_rotating_bogus_tokens_share_one_bucket(monkeypatch):

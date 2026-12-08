@@ -1,5 +1,6 @@
 # memory/controller.py
 import os
+import threading
 from typing import Any, List, Optional
 
 from memory.episodic import EpisodicMemory
@@ -27,21 +28,40 @@ class MemoryController:
         self.working = WorkingMemory(capacity=16)
         self.episodic = EpisodicMemory(store=store, tenant_id=tenant_id)
         self.semantic = KnowledgeGraph()
+        # Serializes push/archive/evict so concurrent observe() calls cannot
+        # drop slots between working and episodic memory.
+        self._lock = threading.RLock()
 
     @property
     def tenant_id(self) -> str:
         return self.episodic.tenant_id
 
+    EVICTION_THRESHOLD = 0.25
+
     def observe(self, content: Any, relevance: float = 1.0, source: str = "input"):
-        self.working.push(content, relevance=relevance, source=source)
-        evicted = self.working.flush_cold(threshold=0.25)
-        for slot in evicted:
-            self.episodic.record(
-                action="evict_from_working",
-                observation=str(slot.content),
-                outcome="archived",
-                metadata={"source": slot.source, "relevance": slot.relevance}
-            )
+        with self._lock:
+            self.working.push(content, relevance=relevance, source=source)
+            cold = [s for s in self.working.slots if s.relevance < self.EVICTION_THRESHOLD]
+            archived = []
+            try:
+                # Archive first; a slot leaves working memory only once its
+                # episodic record has been written. If a write fails, the
+                # unarchived slots stay in working memory and the error propagates.
+                for slot in cold:
+                    self.episodic.record(
+                        action="evict_from_working",
+                        observation=str(slot.content),
+                        outcome="archived",
+                        metadata={"source": slot.source, "relevance": slot.relevance}
+                    )
+                    archived.append(slot)
+            finally:
+                if archived:
+                    done = {id(s) for s in archived}
+                    self.working.slots = type(self.working.slots)(
+                        (s for s in self.working.slots if id(s) not in done),
+                        maxlen=self.working.capacity,
+                    )
 
     def consolidate(self, predicates: List[MRLPredicate]):
         for pred in predicates:

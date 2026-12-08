@@ -13,7 +13,6 @@ client = TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"})
 @pytest.fixture(autouse=True)
 def _configured_token(monkeypatch):
     monkeypatch.setenv("RHNS_API_TOKEN", TOKEN)
-    monkeypatch.delenv("RHNS_API_AUTH_DISABLED", raising=False)
     api_main.rate_limiter.reset()
 
 

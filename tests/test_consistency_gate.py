@@ -120,3 +120,12 @@ def test_r3_follows_implication_chains_of_any_length():
 def test_implication_cycles_terminate():
     preds = [P("is_a", "x", "a"), P("implies", "a", "b"), P("implies", "b", "a")]
     assert ConsistencyGate(preds).rejections == {}
+
+
+def test_check_rejects_unknown_and_case_variant_predicates():
+    gate = ConsistencyGate([P("causes", "a", "b"), P("causes", "b", "a"), P("is_a", "x", "y")])
+    assert gate.check(P("is_a", "x", "y")) == (True, "OK")
+    assert gate.check(P("is_a", "q", "r"))[0] is False
+    assert gate.check(P("causes", "A", "B"))[0] is False
+    for p in (P("is_a", "x", "y"), P("is_a", "q", "r"), P("causes", "a", "b")):
+        assert gate.check(p)[0] is gate(predicate_key(p))

@@ -9,7 +9,7 @@ import json
 import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
 
 from audit.ledger import AuditLedger, SQLiteAuditLedger
@@ -17,6 +17,7 @@ from audit.postgres_ledger import PostgresAuditLedger
 from security import (
     MIN_API_TOKEN_BYTES,
     RateLimiter,
+    bearer_scheme,
     bearer_token_is_valid,
     enforce_rate_limit,
     require_bearer_token,
@@ -131,8 +132,7 @@ def architecture() -> dict[str, Any]:
 
 
 def _authorize(request: Request) -> None:
-    # /reason has no local opt-out: a token is always required.
-    require_bearer_token(request, allow_disable=False)
+    require_bearer_token(request)
 
 
 async def _read_bounded_json(request: Request) -> Any:
@@ -162,7 +162,7 @@ async def _read_bounded_json(request: Request) -> Any:
         raise HTTPException(status_code=400, detail="Request body must be valid JSON.")
 
 
-@app.post("/reason")
+@app.post("/reason", dependencies=[Security(bearer_scheme)])
 async def reason(request: Request) -> dict[str, Any]:
     enforce_rate_limit(rate_limiter, request, authenticated=bearer_token_is_valid(request))
     _authorize(request)

@@ -31,6 +31,7 @@ class ConsistencyGate:
 
     def __init__(self, predicates: Iterable[MRLPredicate]):
         self.predicates = list(predicates)
+        self._known = frozenset(predicate_key(p) for p in self.predicates)
         self._reasons: Dict[str, str] = {}
         self._evaluate()
 
@@ -108,13 +109,16 @@ class ConsistencyGate:
         return dict(self._reasons)
 
     def check(self, predicate: MRLPredicate) -> Tuple[bool, str]:
-        reason = self._reasons.get(predicate_key(predicate))
+        """Same decision as the LATS validator: unknown predicates are rejected."""
+        key = predicate_key(predicate)
+        if key not in self._known:
+            return False, "UNKNOWN predicate was not part of the checked set"
+        reason = self._reasons.get(key)
         return (False, reason) if reason else (True, "OK")
 
     def __call__(self, state: str) -> bool:
         """LATS validator: True only for a known, non-conflicting predicate state."""
-        known = {predicate_key(p) for p in self.predicates}
-        return state in known and state not in self._reasons
+        return state in self._known and state not in self._reasons
 
 class SymbolicVerifier:
     """

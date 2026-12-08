@@ -68,12 +68,13 @@ class SQLiteMemoryStore:
                 CREATE TABLE IF NOT EXISTS memory_episodes (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     tenant_id TEXT NOT NULL,
-                    episode_id TEXT NOT NULL UNIQUE,
+                    episode_id TEXT NOT NULL,
                     timestamp REAL NOT NULL,
                     action TEXT NOT NULL,
                     observation TEXT NOT NULL,
                     outcome TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL
+                    metadata_json TEXT NOT NULL,
+                    UNIQUE (tenant_id, episode_id)
                 );
                 CREATE INDEX IF NOT EXISTS memory_episodes_tenant_seq
                     ON memory_episodes (tenant_id, seq);
@@ -121,6 +122,11 @@ class SQLiteMemoryStore:
 
     def recent(self, tenant_id: str, n: int) -> List[Dict[str, Any]]:
         validate_tenant_id(tenant_id)
+        # SQLite treats a negative LIMIT as "no limit"; never let that through.
+        if type(n) is not int or n < 0:
+            raise ValueError("n must be a non-negative integer")
+        if n == 0:
+            return []
         rows = self._rows(
             "SELECT * FROM memory_episodes WHERE tenant_id = ? ORDER BY seq DESC LIMIT ?",
             (tenant_id, n),

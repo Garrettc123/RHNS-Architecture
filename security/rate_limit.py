@@ -28,6 +28,8 @@ class RateLimiter:
                  max_clients: int = MAX_TRACKED_CLIENTS):
         if type(per_minute) is not int or per_minute < 1:
             raise ValueError("per_minute must be a positive integer")
+        if type(max_clients) is not int or max_clients < 1:
+            raise ValueError("max_clients must be a positive integer")
         self.capacity = float(per_minute)
         self.refill_per_second = per_minute / 60.0
         self.clock = clock

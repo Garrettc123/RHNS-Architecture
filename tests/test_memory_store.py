@@ -102,3 +102,87 @@ def test_recall_by_outcome_is_unicode_case_insensitive_like_in_process():
             e.outcome for e in local.recall_by_outcome(keyword)
         ]
     assert len(durable.recall_by_outcome("échec")) == 1
+
+
+def test_episode_ids_are_unique_per_tenant_not_globally():
+    store = SQLiteMemoryStore(":memory:")
+    store.append("acme", "ep_same", 1.0, "a", "o", "ok", {})
+    store.append("globex", "ep_same", 1.0, "a", "o", "ok", {})
+    assert store.count("acme") == store.count("globex") == 1
+    import sqlite3
+    with pytest.raises(sqlite3.IntegrityError):
+        store.append("acme", "ep_same", 2.0, "a", "o", "ok", {})
+
+
+@pytest.mark.parametrize("n", [-1, -100, 1.5, "3"])
+def test_store_recent_rejects_invalid_limits(n):
+    store = SQLiteMemoryStore(":memory:")
+    for i in range(3):
+        store.append("t", f"ep{i}", float(i), "a", "o", "ok", {})
+    with pytest.raises(ValueError):
+        store.recent("t", n)
+    assert store.recent("t", 0) == []
+
+
+def test_failed_archive_keeps_slots_in_working_memory():
+    class FailingStore(SQLiteMemoryStore):
+        def append(self, *args, **kwargs):
+            raise RuntimeError("disk full")
+
+    controller = MemoryController(store=FailingStore(":memory:"))
+    with pytest.raises(RuntimeError):
+        controller.observe("cold fact", relevance=0.1)
+    assert [s.content for s in controller.working.slots] == ["cold fact"]
+    assert controller.episodic.log == []
+
+
+def test_partial_archive_failure_evicts_only_archived_slots():
+    class FlakyStore(SQLiteMemoryStore):
+        calls = 0
+
+        def append(self, *args, **kwargs):
+            FlakyStore.calls += 1
+            if FlakyStore.calls == 2:
+                raise RuntimeError("transient")
+            return super().append(*args, **kwargs)
+
+    controller = MemoryController(store=FlakyStore(":memory:"))
+    controller.working.push("cold-1", relevance=0.1)
+    with pytest.raises(RuntimeError):
+        controller.observe("cold-2", relevance=0.1)
+    assert [e.observation for e in controller.episodic.log] == ["cold-1"]
+    assert [s.content for s in controller.working.slots] == ["cold-2"]
+
+
+def test_concurrent_observe_loses_nothing():
+    import threading
+
+    controller = MemoryController(store=SQLiteMemoryStore(":memory:"))
+    controller.working.capacity = 10_000
+    from collections import deque
+    controller.working.slots = deque(maxlen=10_000)
+
+    def worker(tag):
+        for i in range(200):
+            controller.observe(f"{tag}-{i}", relevance=0.1 if i % 2 else 0.9)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in "abcd"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    hot = {s.content for s in controller.working.slots}
+    cold = {e.observation for e in controller.episodic.log}
+    expected = {f"{t}-{i}" for t in "abcd" for i in range(200)}
+    assert hot | cold == expected
+    assert not hot & cold
+
+
+def test_agent_passes_tenant_to_memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("RHNS_MEMORY_DB_PATH", str(tmp_path / "agent.db"))
+    from core.agent import RHNSAgent
+    a = RHNSAgent(hrm_hidden=32, hrm_input=32, hrm_T=1, vocab_size=16, tenant_id="acme")
+    b = RHNSAgent(hrm_hidden=32, hrm_input=32, hrm_T=1, vocab_size=16, tenant_id="globex")
+    a.memory.observe("acme secret", relevance=0.1)
+    assert a.memory.tenant_id == "acme"
+    assert b.memory.episodic.log == []
