@@ -70,13 +70,15 @@ class RateLimiter:
             self._buckets.clear()
 
 
-def client_key(request: Request) -> str:
-    """Bucket by credential fingerprint when one is sent, otherwise by client host.
+def client_key(request: Request, authenticated: bool = False) -> str:
+    """Bucket by credential fingerprint only for a verified credential.
 
-    The raw credential is never stored; only a SHA-256 prefix is used as the key.
+    Unverified or missing credentials are bucketed by client host, so a caller
+    cannot get a fresh bucket by sending a different bogus header each time.
+    The raw credential is never stored; only a SHA-256 prefix is used.
     """
     authorization = request.headers.get("authorization", "")
-    if authorization:
+    if authenticated and authorization:
         digest = hashlib.sha256(authorization.encode("utf-8")).hexdigest()[:32]
         return f"cred:{digest}"
     host = request.client.host if request.client else "unknown"
@@ -84,10 +86,10 @@ def client_key(request: Request) -> str:
 
 
 def enforce_rate_limit(limiter: Optional[RateLimiter], request: Request,
-                       cost: int = 1) -> None:
+                       cost: int = 1, authenticated: bool = False) -> None:
     if limiter is None:
         return
-    allowed, retry_after = limiter.acquire(client_key(request), cost)
+    allowed, retry_after = limiter.acquire(client_key(request, authenticated), cost)
     if not allowed:
         headers = {} if math.isinf(retry_after) else {
             "Retry-After": str(max(1, math.ceil(retry_after)))

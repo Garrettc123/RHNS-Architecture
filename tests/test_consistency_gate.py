@@ -84,3 +84,27 @@ def test_controller_reports_rejections_and_operator_history():
     assert result["verifier_status"] == "consistency_checked"
     assert "verifier: 1 admitted, 2 rejected" in result["operator_history"]
     assert result["tree_size"] == 2
+
+
+def test_conflict_beyond_search_window_still_rejects_in_window_predicate():
+    # Parser order is is_a, causes, ..., contradicts. The two is_a memberships
+    # are in the 8-predicate window; the contradicts constraint is 10th.
+    filler = " and ".join(f"p{i} causes q{i}" for i in range(7))
+    goal = f"rex is a cat and rex is a dog and {filler} and cat contradicts dog"
+    controller = LATSController()
+    window = [predicate_key(p) for p in controller.parser.parse(goal)][:controller.MAX_PREDICATES]
+    assert {"is_a(rex, cat)", "is_a(rex, dog)"} <= set(window)
+    assert "contradicts(cat, dog)" not in window
+
+    result = controller.run(goal)
+    assert result["best_state"] not in {"is_a(rex, cat)", "is_a(rex, dog)"}
+    assert not {"is_a(rex, cat)", "is_a(rex, dog)"} & set(result["subgoal_stack"])
+    assert result["verifier_status"] == "consistency_checked"
+
+
+def test_gate_handles_maximum_length_goal_quickly():
+    import time
+    goal = ("a is a b " * 250)[:2000]
+    start = time.perf_counter()
+    LATSController().run(goal)
+    assert time.perf_counter() - start < 2.0

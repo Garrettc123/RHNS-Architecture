@@ -9,7 +9,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from search.lats_controller import LATSController
-from security import RateLimiter, enforce_rate_limit, require_bearer_token
+from security import (
+    RateLimiter,
+    bearer_token_is_valid,
+    enforce_rate_limit,
+    require_bearer_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +45,9 @@ rate_limiter = RateLimiter.from_env()
 
 def _guard(request: Request, cost: int = 1) -> None:
     """Rate-limit first (so failed auth attempts are also bounded), then authenticate."""
-    enforce_rate_limit(rate_limiter, request, cost)
+    enforce_rate_limit(
+        rate_limiter, request, cost, authenticated=bearer_token_is_valid(request)
+    )
     require_bearer_token(request, allow_disable=True)
 
 

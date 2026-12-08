@@ -13,6 +13,17 @@ def _truthy(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes"}
 
 
+def bearer_token_is_valid(request: Request) -> bool:
+    """True only when the request carries the configured token (constant time)."""
+    expected = os.getenv("RHNS_API_TOKEN", "")
+    if len(expected.encode("utf-8")) < MIN_API_TOKEN_BYTES:
+        return False
+    supplied = request.headers.get("authorization", "")
+    return hmac.compare_digest(
+        supplied.encode("utf-8"), f"Bearer {expected}".encode("utf-8")
+    )
+
+
 def require_bearer_token(request: Request, *, allow_disable: bool = False) -> None:
     """Require ``Authorization: Bearer $RHNS_API_TOKEN``.
 

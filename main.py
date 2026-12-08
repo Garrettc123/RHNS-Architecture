@@ -17,6 +17,7 @@ from audit.postgres_ledger import PostgresAuditLedger
 from security import (
     MIN_API_TOKEN_BYTES,
     RateLimiter,
+    bearer_token_is_valid,
     enforce_rate_limit,
     require_bearer_token,
 )
@@ -163,7 +164,7 @@ async def _read_bounded_json(request: Request) -> Any:
 
 @app.post("/reason")
 async def reason(request: Request) -> dict[str, Any]:
-    enforce_rate_limit(rate_limiter, request)
+    enforce_rate_limit(rate_limiter, request, authenticated=bearer_token_is_valid(request))
     _authorize(request)
     persistent_required = _persistence_required()
     storage_ready = _storage_ready()

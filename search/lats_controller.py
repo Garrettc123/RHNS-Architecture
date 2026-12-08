@@ -34,11 +34,14 @@ class LATSController:
         if schema != "general_reasoning":
             raise ValueError("only the general_reasoning schema is implemented")
 
-        predicates = self.parser.parse(goal)[:self.MAX_PREDICATES]
+        # The gate must see every parsed predicate: a predicate beyond the
+        # search window can still conflict with one inside it.
+        all_predicates = self.parser.parse(goal)
+        gate = ConsistencyGate(all_predicates)
+        rejected = gate.rejections
+        predicates = all_predicates[:self.MAX_PREDICATES]
         states = [predicate_key(p) for p in predicates]
         scores = dict(zip(states, (p.confidence for p in predicates)))
-        gate = ConsistencyGate(predicates)
-        rejected = gate.rejections
 
         # The critic is a syntactic ranking only. No truth claims are made.
         search = LATS(
@@ -67,7 +70,8 @@ class LATSController:
             "frame_id": str(uuid.uuid4()),
             "verifier_status": status,
             "operator_history": [
-                f"parser: {len(states)} predicate(s) extracted",
+                f"parser: {len(all_predicates)} predicate(s) extracted, "
+                f"{len(states)} in search window",
                 f"verifier: {len(admitted)} admitted, {len(rejected)} rejected",
                 f"lats: selected {best_state!r}" if best_state else "lats: no admissible candidate",
                 "execution: skipped (read-only diagnostic)",

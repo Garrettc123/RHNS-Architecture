@@ -157,3 +157,32 @@ def test_main_reason_has_no_auth_opt_out(monkeypatch):
 
 def test_main_root_reports_rate_limit():
     assert main.root()["capabilities"]["rate_limit_per_minute"] >= 1
+
+
+def test_rotating_bogus_tokens_share_one_bucket(monkeypatch):
+    monkeypatch.setattr(api_main, "rate_limiter", RateLimiter(per_minute=2, clock=FakeClock()))
+    client = TestClient(api_main.app)
+    codes = [
+        client.post("/run", json={"goal": "x"},
+                    headers={"Authorization": f"Bearer bogus-{i}"}).status_code
+        for i in range(3)
+    ]
+    assert codes == [401, 401, 429]
+
+
+def test_valid_token_gets_its_own_bucket_separate_from_failed_attempts(monkeypatch):
+    monkeypatch.setattr(api_main, "rate_limiter", RateLimiter(per_minute=1, clock=FakeClock()))
+    client = TestClient(api_main.app)
+    assert client.post("/run", json={"goal": "x"},
+                       headers={"Authorization": "Bearer wrong"}).status_code == 401
+    # Same host, but a verified credential is bucketed by its fingerprint.
+    assert client.post("/run", json={"goal": "fire causes smoke"}, headers=AUTH).status_code == 200
+
+
+def test_main_reason_rotating_bogus_tokens_are_limited(monkeypatch):
+    monkeypatch.setattr(main, "rate_limiter", RateLimiter(per_minute=1, clock=FakeClock()))
+    client = TestClient(main.app)
+    headers = {"content-type": "application/json"}
+    first = client.post("/reason", content="{}", headers={**headers, "Authorization": "Bearer a"})
+    second = client.post("/reason", content="{}", headers={**headers, "Authorization": "Bearer b"})
+    assert (first.status_code, second.status_code) == (401, 429)
