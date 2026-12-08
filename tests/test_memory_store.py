@@ -186,3 +186,54 @@ def test_agent_passes_tenant_to_memory(tmp_path, monkeypatch):
     a.memory.observe("acme secret", relevance=0.1)
     assert a.memory.tenant_id == "acme"
     assert b.memory.episodic.log == []
+
+
+def test_failed_write_rolls_back_and_releases_the_write_lock(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "memory.db")
+    first = SQLiteMemoryStore(path)
+    first.append("acme", "ep1", 1.0, "a", "o", "ok", {})
+    with pytest.raises(sqlite3.IntegrityError):
+        first.append("acme", "ep1", 2.0, "a", "o", "ok", {})
+    assert first._connection.in_transaction is False
+    second = SQLiteMemoryStore(path)
+    second._connection.execute("PRAGMA busy_timeout = 200")
+    second.append("acme", "ep2", 3.0, "a", "o", "ok", {})  # must not hit "database is locked"
+    assert second.count("acme") == 2
+
+
+def test_pending_cold_slots_survive_a_full_deque_after_recovery():
+    class RecoveringStore(SQLiteMemoryStore):
+        failing = True
+
+        def append(self, *args, **kwargs):
+            if RecoveringStore.failing:
+                raise RuntimeError("disk full")
+            return super().append(*args, **kwargs)
+
+    controller = MemoryController(store=RecoveringStore(":memory:"))
+    capacity = controller.working.capacity
+    pending = [f"cold-{i}" for i in range(capacity)]
+    # A full deque of cold slots whose archives failed (reachable before this
+    # fix by repeated failing observe() calls).
+    for content in pending:
+        controller.working.push(content, relevance=0.1)
+    assert [s.content for s in controller.working.slots] == pending
+
+    RecoveringStore.failing = False
+    controller.observe("hot", relevance=1.0)
+    assert [e.observation for e in controller.episodic.log] == pending
+    assert [s.content for s in controller.working.slots] == ["hot"]
+
+
+def test_failed_pending_archive_rejects_new_observation_and_keeps_slots():
+    class FailingStore(SQLiteMemoryStore):
+        def append(self, *args, **kwargs):
+            raise RuntimeError("disk full")
+
+    controller = MemoryController(store=FailingStore(":memory:"))
+    with pytest.raises(RuntimeError):
+        controller.observe("cold", relevance=0.1)
+    with pytest.raises(RuntimeError):
+        controller.observe("next", relevance=1.0)
+    assert [s.content for s in controller.working.slots] == ["cold"]

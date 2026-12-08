@@ -58,16 +58,22 @@ class ConsistencyGate:
                 implies.setdefault(args[0], set()).add(args[1])
 
         # R3 needs the implies-closure of each class membership.
-        def closure(cls: str) -> Set[str]:
+        closures: Dict[str, FrozenSet[str]] = {}
+
+        def closure(cls: str) -> FrozenSet[str]:
             # Run to exhaustion: the visited set bounds this by the number of
             # distinct classes, so no partial closure is ever treated as verified.
+            cached = closures.get(cls)
+            if cached is not None:
+                return cached
             seen, frontier = {cls}, {cls}
             while frontier:
                 frontier = {n for c in frontier for n in implies.get(c, ())} - seen
                 seen |= frontier
-            return seen
+            closures[cls] = result = frozenset(seen)
+            return result
 
-        memberships: Dict[str, List[Tuple[MRLPredicate, Set[str]]]] = {}
+        memberships: Dict[str, List[Tuple[MRLPredicate, FrozenSet[str]]]] = {}
         for p in self.predicates:
             args = self._norm(p.arguments)
             if len(args) != 2:
@@ -82,27 +88,27 @@ class ConsistencyGate:
             if p.functor == "is_a":
                 memberships.setdefault(args[0], []).append((p, closure(args[1])))
 
+        # Index which memberships of a subject derive each class, then test
+        # only the contradicting pairs. Cost is linear in the closure sizes plus
+        # (contradictions x memberships), not quadratic in closure size.
+        pairs = sorted(tuple(sorted(pair)) for pair in exclusive)
         for subject, items in memberships.items():
-            for i, (p, classes) in enumerate(items):
-                for j, (_other, other_classes) in enumerate(items):
-                    if i == j:
-                        continue
-                    for a in classes:
-                        clash = next(
-                            (b for b in other_classes if frozenset((a, b)) in exclusive),
-                            None,
-                        )
-                        if clash is not None:
-                            self._reject(
-                                p, f"R3 {subject} cannot be both {a} and {clash}"
-                            )
-                            break
+            holders: Dict[str, Set[int]] = {}
+            for index, (_p, classes) in enumerate(items):
+                for cls in classes:
+                    holders.setdefault(cls, set()).add(index)
+            for a, b in pairs:
+                with_a, with_b = holders.get(a), holders.get(b)
+                if not with_a or not with_b:
+                    continue
+                for mine, theirs, x, y in ((with_a, with_b, a, b), (with_b, with_a, b, a)):
+                    for index in sorted(mine):
+                        if theirs - {index}:
+                            self._reject(items[index][0], f"R3 {subject} cannot be both {x} and {y}")
             # A single membership can also clash with itself through implies.
-            for p, classes in items:
-                for a in classes:
-                    if any(frozenset((a, b)) in exclusive for b in classes if b != a):
-                        self._reject(p, f"R3 {subject} derives mutually exclusive classes")
-                        break
+            for a, b in pairs:
+                for index in sorted(holders.get(a, set()) & holders.get(b, set())):
+                    self._reject(items[index][0], f"R3 {subject} derives mutually exclusive classes")
 
     @property
     def rejections(self) -> Dict[str, str]:

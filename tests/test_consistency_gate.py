@@ -129,3 +129,35 @@ def test_check_rejects_unknown_and_case_variant_predicates():
     assert gate.check(P("causes", "A", "B"))[0] is False
     for p in (P("is_a", "x", "y"), P("is_a", "q", "r"), P("causes", "a", "b")):
         assert gate.check(p)[0] is gate(predicate_key(p))
+
+
+def test_r3_adversarial_membership_closures_stay_fast():
+    """76 memberships x 77-class closures with an unrelated contradiction.
+
+    The previous pairwise scan did ~34M exclusion tests (several seconds per
+    goal); the indexed check is linear in the closure sizes.
+    """
+    import time
+    goal = ";".join(
+        ["x is a a0"] * 76
+        + [f"if a{i} then a{i + 1}" for i in range(76)]
+        + ["u contradicts v"]
+    )
+    assert len(goal) <= 2000
+    preds = NeuralSymbolicParser().parse(goal)
+    start = time.perf_counter()
+    gate = ConsistencyGate(preds)
+    assert time.perf_counter() - start < 0.5
+    assert gate.rejections == {}
+
+
+def test_r3_indexed_check_still_rejects_both_sides_and_self_conflict():
+    preds = [
+        P("is_a", "rex", "dog"), P("is_a", "rex", "cat"), P("contradicts", "dog", "cat"),
+        P("is_a", "tom", "kitten"), P("implies", "kitten", "cat"), P("implies", "kitten", "dog"),
+        P("is_a", "ann", "dog"),
+    ]
+    rejected = ConsistencyGate(preds).rejections
+    assert {"is_a(rex, dog)", "is_a(rex, cat)", "is_a(tom, kitten)"} <= set(rejected)
+    assert "derives mutually exclusive" in rejected["is_a(tom, kitten)"]
+    assert "is_a(ann, dog)" not in rejected

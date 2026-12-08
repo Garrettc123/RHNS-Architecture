@@ -40,28 +40,42 @@ class MemoryController:
 
     def observe(self, content: Any, relevance: float = 1.0, source: str = "input"):
         with self._lock:
+            # A cold slot whose earlier archive failed is still pending. Archive
+            # pending slots before pushing, because a push into the full,
+            # bounded deque would silently drop the oldest slot. If that archive
+            # fails, the new observation is rejected and the pending slots stay.
+            self._archive_cold()
             self.working.push(content, relevance=relevance, source=source)
-            cold = [s for s in self.working.slots if s.relevance < self.EVICTION_THRESHOLD]
-            archived = []
-            try:
-                # Archive first; a slot leaves working memory only once its
-                # episodic record has been written. If a write fails, the
-                # unarchived slots stay in working memory and the error propagates.
-                for slot in cold:
-                    self.episodic.record(
-                        action="evict_from_working",
-                        observation=str(slot.content),
-                        outcome="archived",
-                        metadata={"source": slot.source, "relevance": slot.relevance}
-                    )
-                    archived.append(slot)
-            finally:
-                if archived:
-                    done = {id(s) for s in archived}
-                    self.working.slots = type(self.working.slots)(
-                        (s for s in self.working.slots if id(s) not in done),
-                        maxlen=self.working.capacity,
-                    )
+            self._archive_cold()
+
+    def _archive_cold(self) -> None:
+        """Move cold slots to episodic memory. Caller holds ``_lock``.
+
+        A slot leaves working memory only once its episodic record has been
+        written; on a failed write the unarchived slots stay and the error
+        propagates. Hot slots are scratch space and are not archived, so the
+        bounded deque still drops its oldest hot slot when full.
+        """
+        cold = [s for s in self.working.slots if s.relevance < self.EVICTION_THRESHOLD]
+        if not cold:
+            return
+        archived = []
+        try:
+            for slot in cold:
+                self.episodic.record(
+                    action="evict_from_working",
+                    observation=str(slot.content),
+                    outcome="archived",
+                    metadata={"source": slot.source, "relevance": slot.relevance}
+                )
+                archived.append(slot)
+        finally:
+            if archived:
+                done = {id(s) for s in archived}
+                self.working.slots = type(self.working.slots)(
+                    (s for s in self.working.slots if id(s) not in done),
+                    maxlen=self.working.capacity,
+                )
 
     def consolidate(self, predicates: List[MRLPredicate]):
         for pred in predicates:

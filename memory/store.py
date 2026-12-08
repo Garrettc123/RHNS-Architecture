@@ -90,13 +90,23 @@ class SQLiteMemoryStore:
         validate_tenant_id(tenant_id)
         metadata_json = _canonical_metadata(metadata)
         with self._lock:
-            self._connection.execute(
+            self._write(
                 "INSERT INTO memory_episodes "
                 "(tenant_id, episode_id, timestamp, action, observation, outcome, metadata_json) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (tenant_id, episode_id, timestamp, action, observation, outcome, metadata_json),
             )
+
+    def _write(self, sql: str, params: tuple) -> sqlite3.Cursor:
+        """Run one write and commit; on any failure roll back so the
+        transaction (and SQLite's write lock) is never left open. Caller holds _lock."""
+        try:
+            cursor = self._connection.execute(sql, params)
             self._connection.commit()
+            return cursor
+        except BaseException:
+            self._connection.rollback()
+            raise
 
     def _rows(self, sql: str, params: tuple) -> List[Dict[str, Any]]:
         with self._lock:
@@ -155,10 +165,9 @@ class SQLiteMemoryStore:
         """Erase every episode for one tenant (e.g. a data-deletion request)."""
         validate_tenant_id(tenant_id)
         with self._lock:
-            cursor = self._connection.execute(
+            cursor = self._write(
                 "DELETE FROM memory_episodes WHERE tenant_id = ?", (tenant_id,)
             )
-            self._connection.commit()
         return cursor.rowcount
 
     def close(self) -> None:
