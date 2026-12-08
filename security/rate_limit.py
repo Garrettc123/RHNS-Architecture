@@ -16,6 +16,8 @@ from typing import Callable, Optional, Tuple
 
 from fastapi import HTTPException, Request
 
+from .auth import _supplied_token
+
 DEFAULT_LIMIT_PER_MINUTE = 60
 MAX_TRACKED_CLIENTS = 10_000
 
@@ -77,11 +79,13 @@ def client_key(request: Request, authenticated: bool = False) -> str:
 
     Unverified or missing credentials are bucketed by client host, so a caller
     cannot get a fresh bucket by sending a different bogus header each time.
-    The raw credential is never stored; only a SHA-256 prefix is used.
+    The fingerprint is taken from the normalized token (the value auth
+    compares), so changing the scheme's casing or whitespace does not yield a
+    fresh bucket. The raw credential is never stored; only a SHA-256 prefix.
     """
-    authorization = request.headers.get("authorization", "")
-    if authenticated and authorization:
-        digest = hashlib.sha256(authorization.encode("utf-8")).hexdigest()[:32]
+    token = _supplied_token(request) if authenticated else None
+    if token:
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
         return f"cred:{digest}"
     host = request.client.host if request.client else "unknown"
     return f"host:{host}"

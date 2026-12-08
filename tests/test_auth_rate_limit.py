@@ -232,3 +232,16 @@ def test_main_reason_rotating_bogus_tokens_are_limited(monkeypatch):
     first = client.post("/reason", content="{}", headers={**headers, "Authorization": "Bearer a"})
     second = client.post("/reason", content="{}", headers={**headers, "Authorization": "Bearer b"})
     assert (first.status_code, second.status_code) == (401, 429)
+
+
+def test_scheme_casing_and_whitespace_do_not_mint_fresh_buckets(monkeypatch):
+    """A valid token keeps one bucket however the scheme is cased or padded."""
+    monkeypatch.setattr(api_main, "rate_limiter", RateLimiter(per_minute=2))
+    client = TestClient(api_main.app)
+    variants = [f"Bearer {TOKEN}", f"bearer {TOKEN}", f"BEARER  {TOKEN} "]
+    codes = [
+        client.post("/run", json={"goal": "A is a B."},
+                    headers={"Authorization": v}).status_code
+        for v in variants
+    ]
+    assert codes == [200, 200, 429]
