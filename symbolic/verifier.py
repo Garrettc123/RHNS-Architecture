@@ -28,7 +28,6 @@ class ConsistencyGate:
 
     REFLEXIVE_FORBIDDEN = {"causes", "depends_on", "contradicts"}
     ACYCLIC = {"causes", "depends_on"}
-    MAX_DERIVATION_ROUNDS = 16
 
     def __init__(self, predicates: Iterable[MRLPredicate]):
         self.predicates = list(predicates)
@@ -59,11 +58,11 @@ class ConsistencyGate:
 
         # R3 needs the implies-closure of each class membership.
         def closure(cls: str) -> Set[str]:
+            # Run to exhaustion: the visited set bounds this by the number of
+            # distinct classes, so no partial closure is ever treated as verified.
             seen, frontier = {cls}, {cls}
-            for _ in range(self.MAX_DERIVATION_ROUNDS):
+            while frontier:
                 frontier = {n for c in frontier for n in implies.get(c, ())} - seen
-                if not frontier:
-                    break
                 seen |= frontier
             return seen
 

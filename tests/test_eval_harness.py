@@ -51,6 +51,8 @@ def test_system_crash_counts_as_wrong_not_as_harness_failure():
     '{"id": "a", "goal": 1, "expected_best_state": ""}',
     '{"id": "a", "goal": "g", "expected_best_state": ""}\n{"id": "a", "goal": "g", "expected_best_state": ""}',
     "not json",
+    '{"id": "a", "goal": "g", "expected_best_state": "", "unsafe_states": "causes(a, b)"}',
+    '{"id": "a", "goal": "g", "expected_best_state": "", "unsafe_states": [1]}',
 ])
 def test_invalid_case_files_rejected(tmp_path, content):
     path = tmp_path / "cases.jsonl"

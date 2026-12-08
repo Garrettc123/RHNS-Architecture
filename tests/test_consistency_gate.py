@@ -108,3 +108,15 @@ def test_gate_handles_maximum_length_goal_quickly():
     start = time.perf_counter()
     LATSController().run(goal)
     assert time.perf_counter() - start < 2.0
+
+
+def test_r3_follows_implication_chains_of_any_length():
+    chain = [P("implies", f"c{i}", f"c{i + 1}") for i in range(17)]
+    preds = [P("is_a", "rex", "c0"), *chain, P("is_a", "rex", "cat"), P("contradicts", "c17", "cat")]
+    gate = ConsistencyGate(preds)
+    assert {"is_a(rex, c0)", "is_a(rex, cat)"} <= set(gate.rejections)
+
+
+def test_implication_cycles_terminate():
+    preds = [P("is_a", "x", "a"), P("implies", "a", "b"), P("implies", "b", "a")]
+    assert ConsistencyGate(preds).rejections == {}

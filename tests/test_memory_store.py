@@ -89,3 +89,16 @@ def test_controller_defaults_to_in_process(monkeypatch):
     controller = MemoryController()
     assert controller.episodic.persistent is False
     assert controller.tenant_id == "default"
+
+
+def test_recall_by_outcome_is_unicode_case_insensitive_like_in_process():
+    durable = EpisodicMemory(store=SQLiteMemoryStore(":memory:"))
+    local = EpisodicMemory()
+    for memory in (durable, local):
+        memory.record("a", "o", "ÉCHEC total")
+        memory.record("a", "o", "success")
+    for keyword in ("échec", "ÉCHEC", "", "SUCC"):
+        assert [e.outcome for e in durable.recall_by_outcome(keyword)] == [
+            e.outcome for e in local.recall_by_outcome(keyword)
+        ]
+    assert len(durable.recall_by_outcome("échec")) == 1

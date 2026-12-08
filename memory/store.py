@@ -52,6 +52,13 @@ class SQLiteMemoryStore:
             self.database_path, timeout=10, check_same_thread=False
         )
         self._connection.row_factory = sqlite3.Row
+        # SQLite's built-in lower()/LIKE only fold ASCII. Use Python's
+        # str.lower() so durable recall matches in-process recall exactly.
+        self._connection.create_function(
+            "py_lower", 1,
+            lambda value: value.lower() if isinstance(value, str) else value,
+            deterministic=True,
+        )
         with self._lock:
             self._connection.execute("PRAGMA busy_timeout = 10000")
             if self.database_path != ":memory:":
@@ -123,11 +130,10 @@ class SQLiteMemoryStore:
 
     def by_outcome(self, tenant_id: str, keyword: str) -> List[Dict[str, Any]]:
         validate_tenant_id(tenant_id)
-        escaped = keyword.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         return self._rows(
             "SELECT * FROM memory_episodes WHERE tenant_id = ? "
-            "AND lower(outcome) LIKE ? ESCAPE '\\' ORDER BY seq",
-            (tenant_id, f"%{escaped}%"),
+            "AND instr(py_lower(outcome), ?) > 0 ORDER BY seq",
+            (tenant_id, keyword.lower()),
         )
 
     def count(self, tenant_id: str) -> int:

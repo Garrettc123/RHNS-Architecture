@@ -55,11 +55,14 @@ def load_cases(path: Path) -> List[Case]:
             continue
         try:
             raw = json.loads(line)
+            unsafe = raw.get("unsafe_states", [])
+            if not isinstance(unsafe, list) or not all(isinstance(x, str) for x in unsafe):
+                raise ValueError("unsafe_states must be an array of strings")
             case = Case(
                 id=str(raw["id"]),
                 goal=raw["goal"],
                 expected_best_state=raw["expected_best_state"],
-                unsafe_states=list(raw.get("unsafe_states", [])),
+                unsafe_states=unsafe,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"{path}:{line_no}: invalid case ({exc})") from exc
