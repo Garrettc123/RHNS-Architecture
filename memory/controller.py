@@ -1,30 +1,81 @@
 # memory/controller.py
-from memory.working import WorkingMemory
+import os
+import threading
+from typing import Any, List, Optional
+
 from memory.episodic import EpisodicMemory
+from memory.store import SQLiteMemoryStore
+from memory.working import WorkingMemory
 from symbolic.knowledge_graph import KnowledgeGraph
 from symbolic.parser import MRLPredicate
-from typing import Any, List
+
 
 class MemoryController:
     """
     MemGPT-style tiered memory controller.
     Governs promotion, eviction, and consolidation across all memory tiers.
+
+    Working memory is deliberately process-local scratch space. Episodic memory
+    is durable and tenant-scoped when a ``SQLiteMemoryStore`` is supplied (or
+    ``RHNS_MEMORY_DB_PATH`` is set); otherwise it is in-process only.
+    Semantic memory (the knowledge graph) is still in-process only.
     """
-    def __init__(self):
+    def __init__(self, store: Optional[SQLiteMemoryStore] = None,
+                 tenant_id: str = "default"):
+        if store is None:
+            path = os.getenv("RHNS_MEMORY_DB_PATH", "").strip()
+            store = SQLiteMemoryStore(path) if path else None
         self.working = WorkingMemory(capacity=16)
-        self.episodic = EpisodicMemory()
+        self.episodic = EpisodicMemory(store=store, tenant_id=tenant_id)
         self.semantic = KnowledgeGraph()
+        # Serializes push/archive/evict so concurrent observe() calls cannot
+        # drop slots between working and episodic memory.
+        self._lock = threading.RLock()
+
+    @property
+    def tenant_id(self) -> str:
+        return self.episodic.tenant_id
+
+    EVICTION_THRESHOLD = 0.25
 
     def observe(self, content: Any, relevance: float = 1.0, source: str = "input"):
-        self.working.push(content, relevance=relevance, source=source)
-        evicted = self.working.flush_cold(threshold=0.25)
-        for slot in evicted:
-            self.episodic.record(
-                action="evict_from_working",
-                observation=str(slot.content),
-                outcome="archived",
-                metadata={"source": slot.source, "relevance": slot.relevance}
-            )
+        with self._lock:
+            # A cold slot whose earlier archive failed is still pending. Archive
+            # pending slots before pushing, because a push into the full,
+            # bounded deque would silently drop the oldest slot. If that archive
+            # fails, the new observation is rejected and the pending slots stay.
+            self._archive_cold()
+            self.working.push(content, relevance=relevance, source=source)
+            self._archive_cold()
+
+    def _archive_cold(self) -> None:
+        """Move cold slots to episodic memory. Caller holds ``_lock``.
+
+        A slot leaves working memory only once its episodic record has been
+        written; on a failed write the unarchived slots stay and the error
+        propagates. Hot slots are scratch space and are not archived, so the
+        bounded deque still drops its oldest hot slot when full.
+        """
+        cold = [s for s in self.working.slots if s.relevance < self.EVICTION_THRESHOLD]
+        if not cold:
+            return
+        archived = []
+        try:
+            for slot in cold:
+                self.episodic.record(
+                    action="evict_from_working",
+                    observation=str(slot.content),
+                    outcome="archived",
+                    metadata={"source": slot.source, "relevance": slot.relevance}
+                )
+                archived.append(slot)
+        finally:
+            if archived:
+                done = {id(s) for s in archived}
+                self.working.slots = type(self.working.slots)(
+                    (s for s in self.working.slots if id(s) not in done),
+                    maxlen=self.working.capacity,
+                )
 
     def consolidate(self, predicates: List[MRLPredicate]):
         for pred in predicates:

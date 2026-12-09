@@ -12,6 +12,7 @@ COPY api/ ./api/
 COPY search/ ./search/
 COPY symbolic/ ./symbolic/
 COPY reasoning/ ./reasoning/
+COPY security/ ./security/
 RUN useradd --uid 10001 --create-home rhns
 USER 10001
 EXPOSE 8090
