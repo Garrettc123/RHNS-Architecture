@@ -15,7 +15,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from audit.ledger import AuditLedger, SQLiteAuditLedger
 from audit.postgres_ledger import PostgresAuditLedger
-from engine import service as engine_service
 from security import (
     MIN_API_TOKEN_BYTES,
     RateLimiter,
@@ -260,10 +259,17 @@ async def _engine_call(request: Request, handler) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc))
 
 
+def _engine():
+    """Import the engine on first use, so /reason and /health run without numpy."""
+    from engine import service
+
+    return service
+
+
 @app.post("/engine/solve", dependencies=[Security(bearer_scheme)])
 async def engine_solve(request: Request) -> dict[str, Any]:
     """Find a grid program that reproduces every example, then answer the test grids."""
-    result = await _engine_call(request, engine_service.solve)
+    result = await _engine_call(request, lambda raw: _engine().solve(raw))
     audit = _audit("engine.solver", "solve", {
         "verdict": result["verdict"],
         "steps": result["steps"],
@@ -280,7 +286,7 @@ async def engine_solve(request: Request) -> dict[str, Any]:
 @app.post("/engine/plan", dependencies=[Security(bearer_scheme)])
 async def engine_plan(request: Request) -> dict[str, Any]:
     """Plan from facts to a goal with permitted operators, checked by a simulator and the policy gate."""
-    result = await _engine_call(request, engine_service.plan)
+    result = await _engine_call(request, lambda raw: _engine().plan(raw))
     audit = _audit("engine.planner", "plan", {
         "verdict": result["verdict"],
         "method": result["method"],
