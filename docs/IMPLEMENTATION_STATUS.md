@@ -16,6 +16,8 @@ that row. Anything without a named test is not claimed.
 | Episodic memory | `memory/episodic.py`, `memory/store.py`, `memory/controller.py` | `tests/test_memory_store.py` | Durable across restarts and scoped by `tenant_id` when a `SQLiteMemoryStore` is supplied or `RHNS_MEMORY_DB_PATH` is set. Otherwise in-process. Episode IDs are unique per tenant. Cold slots (relevance below 0.25) leave working memory only after their archive write succeeds. Pending cold slots are archived before any new push, so a full deque cannot drop them. If that archive fails, the new observation is rejected. Hot slots are scratch space and are not archived: when the 16-slot deque is full, the oldest hot slot is dropped. Failed SQLite writes roll back, so they never hold the write lock. `observe()` is serialized per controller. `RHNSAgent(tenant_id=...)` passes the tenant through. In durable mode, `log` and recall return read-only snapshots, because rows are append-only. Isolation is logical (every query filters by tenant), not cryptographic, and file access exposes all tenants. Tenant IDs are not yet bound to API credentials. |
 | Working and semantic memory | `memory/working.py`, `memory/semantic.py` | `tests/test_all.py` | In-process only, by design for working memory. |
 | Audit | `audit/ledger.py` (in-memory, SQLite), `audit/postgres_ledger.py` | `tests/test_sqlite_audit_ledger.py`, `tests/test_governance_ledger_integrity.py`, `tests/test_audit_migration_contract.py` | Hash chain. SQLite uses append-only triggers, and `/health` and `/reason` verify the chain and fail closed. Not WORM storage, and no independent external anchoring. |
+| Program search engine | `engine/` (`ops`, `policy`, `solver`, `skills`), `main.py` (`/engine/solve`) | `tests/test_engine.py`, `python -m engine.benchmark` | Grid tasks only (ARC format). 96.2% on 420 held-out generated tasks, **1.75% on the ARC-AGI-1 public evaluation set** (9.25% on the training set), with 0 to 3 wrong answers per run. Generated tasks use the engine's own operations, so they do not measure general reasoning. Answers are returned only after independent replay. See [ENGINE.md](ENGINE.md). |
+| Goal planner | `engine/goals.py`, `main.py` (`/engine/plan`) | `tests/test_engine.py` | Recursive decomposition with backtracking, then uniform-cost state search, which proves when no permitted plan exists. Operators blocked by `symbolic/plan_verifier.py` are removed before planning. Produces plans only, never executes them. Correct only relative to the facts and operators supplied. |
 | Evaluation harness | `evaluation/harness.py` | `tests/test_eval_harness.py` | Compares gated LATS with a single-pass baseline on accuracy, unsafe selections, latency and candidates scored. The bundled `smoke.jsonl` is a self-test written against the gate. **No held-out benchmark exists yet, and no accuracy claim is made.** |
 | Neural | `perception/encoder.py`, `reasoning/h_module.py`, `reasoning/l_module.py`, `generation/decoder.py` | `tests/test_all.py` (shape and plumbing only) | Untrained recurrent and decoder weights. Model files must be pre-provisioned. |
 | Metacognition | `metacognition/executive.py` | `tests/test_all.py` | Diagnostic decision classification. Not an enforcement boundary for external actions. |
@@ -28,8 +30,10 @@ that row. Anything without a named test is not claimed.
    from authentication rather than from the caller.
 2. Back rate limits with a shared store when running more than one process.
 3. Anchor audit receipts externally (e.g. a transparency log or WORM bucket).
-4. Build a held-out, independently labeled evaluation set and report harness
-   results on it. Until then, the smoke-fixture numbers describe only the fixture.
+4. Build a held-out, independently labeled evaluation set for the diagnostic
+   LATS path and report harness results on it. Until then, the smoke-fixture
+   numbers describe only the fixture. (The engine has its own held-out
+   benchmark; see `docs/ENGINE.md`.)
 5. Obtain trained, version-pinned neural weights and evaluate them on held-out
    benchmarks. Never authorize actions from uncalibrated scores.
 6. Add approvals, rollback and operations dashboards.

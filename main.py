@@ -10,6 +10,7 @@ import os
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Security
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from audit.ledger import AuditLedger, SQLiteAuditLedger
@@ -81,6 +82,8 @@ def root() -> dict[str, Any]:
             "hash_chained_audit": True,
             "audit_storage": "postgres" if isinstance(ledger, PostgresAuditLedger) else "sqlite" if isinstance(ledger, SQLiteAuditLedger) else "in_memory",
             "plan_execution": False,
+            "program_search": True,
+            "goal_planning": True,
             "persistent_audit_storage": _storage_ready(),
             "authentication_configured": len(os.getenv("RHNS_API_TOKEN", "").encode("utf-8")) >= MIN_API_TOKEN_BYTES,
             "rate_limit_per_minute": int(rate_limiter.capacity),
@@ -115,6 +118,8 @@ def architecture() -> dict[str, Any]:
             "deterministic allowlist and side-effect policy checks",
             "structured violation reports",
             "hash-chained audit ledger",
+            "recursive program search with exact re-verification (/engine/solve)",
+            "constraint-checked goal planning with an independent simulator (/engine/plan)",
             "bearer-token authentication on /reason",
             "per-process token-bucket rate limiting on /reason",
             "durable PostgreSQL audit storage" if isinstance(ledger, PostgresAuditLedger)
@@ -218,3 +223,76 @@ async def reason(request: Request) -> dict[str, Any]:
             "storage": "postgres" if isinstance(ledger, PostgresAuditLedger) else "sqlite" if isinstance(ledger, SQLiteAuditLedger) else "in_memory",
         },
     }
+
+
+def _storage_name() -> str:
+    if isinstance(ledger, PostgresAuditLedger):
+        return "postgres"
+    return "sqlite" if isinstance(ledger, SQLiteAuditLedger) else "in_memory"
+
+
+def _audit(module: str, event: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Record a decision; no answer leaves the server without an intact audit entry."""
+    try:
+        if not ledger.verify_chain():
+            raise HTTPException(status_code=503, detail="Audit integrity check failed; request denied.")
+        entry = ledger.record(module, event, payload)
+        chain_valid = ledger.verify_chain()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503, detail="Audit storage unavailable; request denied.")
+    if not chain_valid:
+        raise HTTPException(status_code=503, detail="Audit integrity check failed; request denied.")
+    return {"index": entry.index, "hash": entry.hash, "chain_valid": chain_valid, "storage": _storage_name()}
+
+
+async def _engine_call(request: Request, handler) -> dict[str, Any]:
+    enforce_rate_limit(rate_limiter, request, authenticated=bearer_token_is_valid(request))
+    _authorize(request)
+    if _persistence_required() and not _storage_ready():
+        raise HTTPException(status_code=503, detail="Engine disabled: persistent audit storage is required.")
+    payload = await _read_bounded_json(request)
+    try:
+        return await run_in_threadpool(handler, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+def _engine():
+    """Import the engine on first use, so /reason and /health run without numpy."""
+    from engine import service
+
+    return service
+
+
+@app.post("/engine/solve", dependencies=[Security(bearer_scheme)])
+async def engine_solve(request: Request) -> dict[str, Any]:
+    """Find a grid program that reproduces every example, then answer the test grids."""
+    result = await _engine_call(request, lambda raw: _engine().solve(raw))
+    audit = _audit("engine.solver", "solve", {
+        "verdict": result["verdict"],
+        "steps": result["steps"],
+        "budget": result["budget"],
+        "agreement": result["agreement"],
+        "fingerprint": result["fingerprint"],
+        "program_sha256": result["program_sha256"],
+    })
+    return {"system": "RHNS AI", **result,
+            "execution": {"performed": False, "reason": "The engine computes answers; it never acts."},
+            "audit": audit}
+
+
+@app.post("/engine/plan", dependencies=[Security(bearer_scheme)])
+async def engine_plan(request: Request) -> dict[str, Any]:
+    """Plan from facts to a goal with permitted operators, checked by a simulator and the policy gate."""
+    result = await _engine_call(request, lambda raw: _engine().plan(raw))
+    audit = _audit("engine.planner", "plan", {
+        "verdict": result["verdict"],
+        "method": result["method"],
+        "actions": [a["action_id"] for a in result["plan"]],
+        "excluded_operators": [o["id"] for o in result["excluded_operators"]],
+    })
+    return {"system": "RHNS AI", **result,
+            "approval_scope": "plan_only_not_execution_authorization",
+            "audit": audit}
