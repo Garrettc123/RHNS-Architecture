@@ -99,7 +99,6 @@ control_plane = ControlPlane(
 app.include_router(build_control_plane_router(control_plane))
 
 
-
 @app.get("/")
 def root() -> dict[str, Any]:
     return {

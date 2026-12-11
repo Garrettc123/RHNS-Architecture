@@ -324,7 +324,8 @@ def summary() -> dict[str, Any]:
     try:
         registry = load_registry()
         legacy = legacy_token() is not None
-        legacy_tenant = legacy_tenant_id() if legacy else None
+        if legacy:
+            legacy_tenant_id()  # validate; the name itself is not published
     except CredentialConfigError:
         # Details (key ids) are logged by security.auth, never published here.
         return {"state": "misconfigured"}
@@ -342,6 +343,5 @@ def summary() -> dict[str, Any]:
         "registry_keys": keys,
         "registry_tenants": len(registry.tenants) if registry is not None else 0,
         "legacy_token": legacy,
-        "legacy_tenant_id": legacy_tenant,
         "legacy_scopes": sorted(LEGACY_SCOPES) if legacy else [],
     }

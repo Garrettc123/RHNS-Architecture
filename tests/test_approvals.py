@@ -425,3 +425,15 @@ def test_capabilities_are_public_and_secret_free(cp):
     assert all(T[name] not in text and token_digest(T[name]) not in text for name in T)
     assert b64url_encode(cp.seed) not in text
     assert caps["capabilities"]["plan_execution"]["state"] == "not_implemented"
+
+
+def test_store_consumes_a_grant_at_most_once(cp):
+    """Defense in depth below the service check: the conditional update itself is single-use."""
+    _, decision = approved(cp)
+    store = main.control_plane.store()
+    grant_id = decision["grant"]["grant_id"]
+    assert store.consume("garcar", grant_id, "exec", cp.clock.now) is True
+    assert store.consume("garcar", grant_id, "exec-2", cp.clock.now) is False
+    assert store.consume("tenant-b", grant_id, "b-exec", cp.clock.now) is False
+    assert store.revoke("garcar", store.get_by_grant("garcar", grant_id)["request_id"],
+                        revoked_by_key_id="ops", reason="late", now=cp.clock.now) is False

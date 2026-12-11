@@ -155,3 +155,14 @@ def test_offline_verifier_ignores_relabelled_keys():
                        *forged.split(".")[1:]])
     with pytest.raises(SignatureInvalid):
         verify_with_jwks(forged, TYP_APPROVAL_GRANT, {"keys": [relabelled] + jwks["keys"]})
+
+
+def test_header_must_name_eddsa_even_when_the_signature_is_valid():
+    keyring = Keyring(generate_seed())
+    header = b64url_encode(json.dumps({"alg": "HS256", "kid": keyring.active_kid,
+                                       "typ": TYP_APPROVAL_GRANT}).encode())
+    payload = b64url_encode(b'{"a":1}')
+    signature = keyring._private.sign(f"{header}.{payload}".encode())
+    with pytest.raises(SignatureInvalid) as error:
+        keyring.verify(f"{header}.{payload}.{b64url_encode(signature)}", TYP_APPROVAL_GRANT)
+    assert error.value.code == "unsupported_algorithm"

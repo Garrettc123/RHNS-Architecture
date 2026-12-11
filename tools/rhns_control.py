@@ -111,7 +111,9 @@ def anchor(fetch_json: Callable[[str], Any], directory: Path) -> dict[str, Any]:
     size = record["claims"]["size"]
     path = directory / f"checkpoint-{size:012d}-{record['claims']['iat']}.json"
     path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return {"written": str(path), "size": size, "consistent_with_previous": previous is not None}
+    return {"written": str(path), "size": size,
+            "previous_size": link["size"] if link else None,
+            "consistent_with_previous": True if link else None}
 
 
 def _http_fetcher(base_url: str, token: str) -> Callable[[str], Any]:

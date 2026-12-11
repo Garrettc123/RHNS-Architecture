@@ -198,10 +198,13 @@ def test_caller_cannot_choose_a_tenant_in_the_body(monkeypatch):
 
 def test_capability_summary_never_contains_digests(monkeypatch):
     monkeypatch.setenv("RHNS_API_TOKEN", LEGACY)
+    monkeypatch.setenv("RHNS_LEGACY_TENANT_ID", "secret-tenant-name")
     monkeypatch.setenv("RHNS_API_CREDENTIALS", registry(key("ops", "garcar", OPS, ["plan:verify"])))
     summary = credentials.summary()
     assert summary["state"] == "registry_and_legacy" and summary["registry_keys"] == 1
-    assert token_digest(OPS) not in json.dumps(summary) and LEGACY not in json.dumps(summary)
+    text = json.dumps(summary)
+    assert token_digest(OPS) not in text and LEGACY not in text
+    assert "secret-tenant-name" not in text and "garcar" not in text
 
 
 def test_tenant_pattern_matches_memory_store():
