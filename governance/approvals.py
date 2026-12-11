@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -65,6 +66,20 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
 );
 CREATE INDEX IF NOT EXISTS rhns_approval_requests_tenant_status
     ON {TABLE} (tenant_id, status, created_at);
+-- Born pending, with no decision or grant, and never replaced: SQLite's
+-- INSERT OR REPLACE deletes the old row without firing DELETE triggers.
+CREATE TRIGGER IF NOT EXISTS rhns_approval_born_pending BEFORE INSERT ON {TABLE}
+WHEN (
+    NEW.status IS 'pending' AND NEW.decided_at IS NULL AND NEW.approver_key_id IS NULL
+    AND NEW.decision_reason IS NULL AND NEW.grant_id IS NULL AND NEW.grant_token IS NULL
+    AND NEW.grant_sha256 IS NULL AND NEW.grant_expires_at IS NULL AND NEW.grant_status IS NULL
+    AND NEW.consumed_at IS NULL AND NEW.consumer_key_id IS NULL AND NEW.revoked_at IS NULL
+    AND NEW.revoked_by_key_id IS NULL AND NEW.revoke_reason IS NULL
+    AND NOT EXISTS (SELECT 1 FROM {TABLE} WHERE request_id = NEW.request_id)
+) IS NOT 1
+BEGIN
+    SELECT RAISE(ABORT, 'approval records are born pending and never replaced');
+END;
 CREATE TRIGGER IF NOT EXISTS rhns_approval_no_delete BEFORE DELETE ON {TABLE}
 BEGIN
     SELECT RAISE(ABORT, 'approval records are append-only');
@@ -200,8 +215,6 @@ class SQLiteApprovalStore(_SQLApprovalStore):
     backend = "sqlite"
 
     def __init__(self, database_path: str):
-        import sqlite3
-
         if not database_path:
             raise ValueError("database_path must be a non-empty path")
         self._sqlite3 = sqlite3
@@ -261,7 +274,7 @@ class PostgresApprovalStore(_SQLApprovalStore):
                 cur.execute(
                     "SELECT COUNT(*) FROM pg_trigger WHERE tgrelid = %s::regclass "
                     "AND tgname IN ('rhns_approval_forward_only', 'rhns_approval_no_delete', "
-                    "'rhns_approval_no_truncate') AND NOT tgisinternal",
+                    "'rhns_approval_no_truncate', 'rhns_approval_born_pending') AND NOT tgisinternal",
                     (TABLE,),
                 )
                 triggers = cur.fetchone()[0]
@@ -270,7 +283,7 @@ class PostgresApprovalStore(_SQLApprovalStore):
                     "('rhns_approval_grant_shape', 'rhns_approval_grant_only_when_approved')",
                     (TABLE,),
                 )
-                if triggers != 3 or cur.fetchone()[0] != 2:
+                if triggers != 4 or cur.fetchone()[0] != 2:
                     raise ApprovalStoreError("approval forward-only protection is not installed")
         except ApprovalStoreError:
             raise
@@ -332,6 +345,15 @@ def approval_store_from_env() -> _SQLApprovalStore:
         store = PostgresApprovalStore(dsn) if dsn else SQLiteApprovalStore(path or ":memory:")
     except ValueError as exc:
         raise ApprovalStoreError(str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise ApprovalStoreError("approval store could not be opened") from exc
     with _store_lock:
-        _store_cache = (key, store)
-    return store
+        # Two first requests may race to build a store: keep the one cached
+        # first, so an in-memory store never splits writes across instances.
+        if _store_cache is not None and _store_cache[0] == key:
+            winner = _store_cache[1]
+        else:
+            _store_cache, winner = (key, store), store
+    if winner is not store:
+        store.close()
+    return winner

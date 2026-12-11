@@ -290,3 +290,136 @@ def test_misconfigured_issuer_fails_closed(cp, monkeypatch):
     monkeypatch.setenv("RHNS_ISSUER", "bad issuer with spaces")
     response = cp["client"].get("/audit/checkpoint", headers=auth("ops"))
     assert response.status_code == 503 and response.json()["detail"]["code"] == "issuer_misconfigured"
+
+
+# ── third review (Copilot) ──────────────────────────────────────────────────
+
+def test_records_are_born_pending_and_never_replaced(cp):
+    client = cp["client"]
+    created = client.post("/approvals", json={"plan": SMS}, headers=auth("agent")).json()
+    decision = client.post(f"/approvals/{created['request_id']}/decision", headers=auth("ops"), json={
+        "decision": "approve", "plan_digest": created["plan_digest"], "reason": "ok to send"}).json()
+    assert client.post("/grants/redeem", json={"grant": decision["grant"]["token"], "plan": SMS},
+                       headers=auth("exec")).status_code == 200
+    with sqlite3.connect(cp["db"]) as raw:
+        row = raw.execute("SELECT * FROM rhns_approval_requests WHERE request_id = ?",
+                          (created["request_id"],)).fetchone()
+        columns = [c[1] for c in raw.execute("PRAGMA table_info(rhns_approval_requests)")]
+        revived = dict(zip(columns, row), grant_status="active", consumed_at=None, consumer_key_id=None)
+        placeholders = ", ".join("?" for _ in columns)
+        with pytest.raises(sqlite3.IntegrityError):  # REPLACE would skip the DELETE trigger
+            raw.execute(f"INSERT OR REPLACE INTO rhns_approval_requests VALUES ({placeholders})",
+                        [revived[c] for c in columns])
+        born_approved = dict(revived, request_id="apr_" + "9" * 32, grant_id="grt_" + "9" * 32)
+        with pytest.raises(sqlite3.IntegrityError):
+            raw.execute(f"INSERT INTO rhns_approval_requests VALUES ({placeholders})",
+                        [born_approved[c] for c in columns])
+    again = client.post("/grants/redeem", json={"grant": decision["grant"]["token"], "plan": SMS},
+                        headers=auth("exec"))
+    assert again.status_code == 403 and again.json()["detail"]["code"] == "grant_consumed"
+
+
+def test_in_memory_ledger_appends_stay_consistent_under_threads():
+    ledger = AuditLedger()
+    barrier = threading.Barrier(8)
+
+    def writer(n):
+        barrier.wait()
+        for i in range(25):
+            ledger.record("m", "e", {"writer": n, "i": i})
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(ledger.entries) == 200 and ledger.verify_chain()
+
+
+def test_unopenable_sqlite_store_is_a_503(cp, monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x")
+    monkeypatch.setenv("RHNS_APPROVALS_DB_PATH", str(blocker / "approvals.db"))
+    response = cp["client"].post("/approvals", json={"plan": SMS}, headers=auth("agent"))
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "approval_store_unavailable"
+
+
+def test_concurrent_first_use_shares_one_in_memory_store(monkeypatch):
+    import governance.approvals as approvals
+
+    monkeypatch.delenv("RHNS_APPROVALS_DATABASE_URL", raising=False)
+    monkeypatch.delenv("RHNS_APPROVALS_DB_PATH", raising=False)
+    monkeypatch.setattr(approvals, "_store_cache", None)
+    barrier, stores = threading.Barrier(8), []
+
+    def first_use():
+        barrier.wait()
+        stores.append(approvals.approval_store_from_env())
+
+    threads = [threading.Thread(target=first_use) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len({id(store) for store in stores}) == 1
+
+
+def test_store_outage_after_start_is_a_503_not_a_500(cp, monkeypatch):
+    store = main.control_plane.store()
+    from governance.approvals import ApprovalStoreError
+
+    def down(*args, **kwargs):
+        raise ApprovalStoreError("down")
+
+    monkeypatch.setattr(store, "get", down)
+    response = cp["client"].get("/approvals/apr_" + "0" * 32, headers=auth("ops"))
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "approval_store_unavailable"
+
+
+class SteppingClock:
+    """Returns ``first`` for the first ``calls`` reads, then ``later``."""
+
+    def __init__(self, first, later, calls):
+        self.first, self.later, self.calls = first, later, calls
+
+    def __call__(self):
+        self.calls -= 1
+        return self.first if self.calls >= 0 else self.later
+
+
+def test_expiry_is_rechecked_at_commit_time(cp, monkeypatch):
+    client = cp["client"]
+    created = client.post("/approvals", json={"plan": SMS, "ttl_seconds": 300}, headers=auth("agent")).json()
+    start = main.control_plane.clock()
+    # The request is live when the decision starts, but expires during the ledger work.
+    monkeypatch.setattr(main.control_plane, "clock", SteppingClock(start, start + 10_000, 1))
+    late = client.post(f"/approvals/{created['request_id']}/decision", headers=auth("ops"), json={
+        "decision": "approve", "plan_digest": created["plan_digest"], "reason": "too late"})
+    assert late.status_code == 409 and late.json()["detail"]["code"] == "request_expired"
+
+    monkeypatch.setattr(main.control_plane, "clock", lambda: start)
+    fresh = client.post("/approvals", json={"plan": SMS}, headers=auth("agent")).json()
+    approved = client.post(f"/approvals/{fresh['request_id']}/decision", headers=auth("ops"), json={
+        "decision": "approve", "plan_digest": fresh["plan_digest"], "reason": "ok to send"})
+    assert approved.status_code == 200, approved.text
+    grant = approved.json()["grant"]
+    # The grant is valid when redemption starts, but expires before it is consumed.
+    monkeypatch.setattr(main.control_plane, "clock", SteppingClock(start, start + 10_000, 1))
+    expired = client.post("/grants/redeem", json={"grant": grant["token"], "plan": SMS}, headers=auth("exec"))
+    assert expired.status_code == 403 and expired.json()["detail"]["code"] == "grant_expired"
+
+
+def test_deeply_nested_token_header_is_malformed_not_a_500(cp):
+    nested = b64url_encode(b"[" * 3000 + b"]" * 3000)
+    token = f"{nested}.{b64url_encode(b'{}')}.{b64url_encode(bytes(64))}"
+    with pytest.raises(SignatureInvalid) as error:
+        Keyring(generate_seed()).verify(token, TYP_APPROVAL_GRANT)
+    assert error.value.code == "malformed_token"
+    response = cp["client"].post("/grants/redeem", json={"grant": token, "plan": SMS}, headers=auth("exec"))
+    assert response.status_code == 403
+
+
+def test_cli_refuses_a_not_after_the_registry_would_reject():
+    with pytest.raises(ValueError):
+        rhns_control.new_credential("k", "t", ["audit:read"], "2027-06-30")
+    assert rhns_control.new_credential("k", "t", ["audit:read"], "2027-06-30T00:00:00Z")["registry_entry"]

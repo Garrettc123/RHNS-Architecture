@@ -100,6 +100,19 @@ def test_null_grant_states_are_blocked_for_the_runtime_role(runtime_url):
     assert store.revoke(tenant, approved_id, revoked_by_key_id="ops", reason="stop", now=now) is True
 
 
+def test_records_are_born_pending_for_the_runtime_role(runtime_url):
+    now = time.time()
+    with psycopg.connect(runtime_url, autocommit=True) as db:
+        with pytest.raises(psycopg.errors.RaiseException):
+            db.execute(
+                "INSERT INTO rhns_approval_requests (request_id, tenant_id, requester_key_id, plan_digest, "
+                "plan_json, gated_actions_json, actions_json, status, created_at, expires_at, decided_at, "
+                "approver_key_id, decision_reason, grant_id, grant_token, grant_sha256, grant_expires_at, "
+                "grant_status) VALUES (%s, 't', 'a', 'sha256:x', '{}', '[]', '[]', 'approved', %s, %s, %s, "
+                "'o', 'r', %s, 'tok', 'h', %s, 'active')",
+                ("apr_" + secrets.token_hex(16), now, now + 60, now, "grt_" + secrets.token_hex(16), now + 60))
+
+
 def test_trigger_alone_blocks_null_paths_without_the_check_constraints(runtime_url):
     """Each layer holds by itself: drop the CHECKs (in a rolled-back transaction)."""
     store = PostgresApprovalStore(runtime_url)

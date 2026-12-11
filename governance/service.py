@@ -57,6 +57,7 @@ from governance.approvals import (
 from governance.policy import assess_for_approval, plan_digest
 from security.credentials import Principal
 from security.signing import (
+    MAX_TOKEN_BYTES,
     TYP_APPROVAL_GRANT,
     TYP_AUDIT_CHECKPOINT,
     Keyring,
@@ -331,6 +332,8 @@ class ApprovalService:
                 "approver": principal.key_id, "requester": record["requester_key_id"],
                 "iat": int(now), "exp": expires,
             })
+            if len(token.encode("utf-8")) > MAX_TOKEN_BYTES:
+                raise GovernanceError(500, "grant_too_large", "The signed grant exceeds the size limit.")
             grant = {"grant_id": grant_id, "token": token, "sha256": _sha256(token),
                      "expires_at": float(expires)}
         status = STATUS_APPROVED if decision == "approve" else STATUS_REJECTED
@@ -346,13 +349,19 @@ class ApprovalService:
             "grant_sha256": grant and grant["sha256"],
             "grant_expires_at": grant and grant["expires_at"],
         })
+        # Fresh clock: the ledger work above takes time, and the store only
+        # accepts the decision while the request is still unexpired.
+        decided_at = self.cp.clock()
         stored = self._store_call("approval_decision_not_persisted", reference, lambda: store.decide(
-            principal.tenant_id, request_id, status=status, decided_at=now,
+            principal.tenant_id, request_id, status=status, decided_at=decided_at,
             approver_key_id=principal.key_id, reason=reason, grant=grant))
         if not stored:
             self._note("approval_decision_superseded", reference)
+            latest = store.get(principal.tenant_id, request_id) or record
+            if latest["status"] == STATUS_PENDING and latest["expires_at"] <= decided_at:
+                raise GovernanceError(409, "request_expired", "The request expired before a decision.")
             raise GovernanceError(409, "request_already_decided",
-                                  "Another decision or the expiry took effect first.")
+                                  "Another decision took effect first.")
         return {
             "request_id": request_id, "status": status, "plan_digest": record["plan_digest"],
             "decided_at": iso(now),
@@ -480,12 +489,17 @@ class ApprovalService:
                      "tenant_id": principal.tenant_id}
         audit = self._audit("grant_redeemed", {**reference, "consumer_key_id": principal.key_id,
                                                "plan_digest": claims["plan_digest"]})
+        # Fresh clock: a grant that expired during verification is not consumed.
+        consumed_at = self.cp.clock()
         consumed = self._store_call("grant_redemption_not_persisted", reference, lambda: store.consume(
-            principal.tenant_id, claims["jti"], principal.key_id, now))
+            principal.tenant_id, claims["jti"], principal.key_id, consumed_at))
         if not consumed:
             self._note("grant_redemption_superseded", reference)
-            raise GovernanceError(403, "grant_consumed",
-                                  "The grant was consumed, revoked or expired first.")
+            latest = store.get_by_grant(principal.tenant_id, claims["jti"]) or record
+            if latest["grant_status"] == GRANT_ACTIVE and latest["grant_expires_at"] <= consumed_at:
+                raise GovernanceError(403, "grant_expired", "The grant expired before it was used.")
+            raise GovernanceError(403, f"grant_{latest['grant_status']}",
+                                  f"The grant is {latest['grant_status']}.")
         return {**result, "consumed": True, "audit": audit,
                 "execution": {"performed": False,
                               "authorized_once": [item["action_id"] for item in actions],

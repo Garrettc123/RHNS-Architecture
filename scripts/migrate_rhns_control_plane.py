@@ -22,7 +22,8 @@ from pathlib import Path
 ROLE = "rhns_audit_runtime"
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "infra" / "postgres_control_plane_schema.sql"
 LOCK_KEY = 628183024
-EXPECTED_TRIGGERS = ("rhns_approval_forward_only", "rhns_approval_no_delete", "rhns_approval_no_truncate")
+EXPECTED_TRIGGERS = ("rhns_approval_forward_only", "rhns_approval_no_delete", "rhns_approval_no_truncate",
+                     "rhns_approval_born_pending")
 EXPECTED_CONSTRAINTS = ("rhns_approval_grant_shape", "rhns_approval_grant_only_when_approved")
 
 
@@ -58,7 +59,8 @@ def migrate(admin_url: str, *, attempts: int = 12, role: str = ROLE) -> None:
                     "GRANT SELECT, INSERT, UPDATE ON public.rhns_approval_requests TO {}").format(identifier))
                 cur.execute(sql.SQL(
                     "GRANT SELECT, INSERT, UPDATE, DELETE ON public.rhns_rate_limits TO {}").format(identifier))
-                for function in ("rhns_approval_reject_removal()", "rhns_approval_forward_only()"):
+                for function in ("rhns_approval_reject_removal()", "rhns_approval_forward_only()",
+                                 "rhns_approval_born_pending()"):
                     cur.execute(f"REVOKE ALL ON FUNCTION public.{function} FROM PUBLIC")
                 cur.execute(
                     "SELECT COUNT(*) FROM pg_trigger WHERE tgrelid = "

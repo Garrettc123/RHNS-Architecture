@@ -105,6 +105,30 @@ BEGIN
 END;
 $$;
 
+-- Records are born pending, with no decision or grant. (Re-inserting an
+-- existing id is a primary-key conflict; ON CONFLICT DO UPDATE goes through
+-- the forward-only UPDATE trigger.)
+CREATE OR REPLACE FUNCTION rhns_approval_born_pending()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (
+    NEW.status IS NOT DISTINCT FROM 'pending' AND NEW.decided_at IS NULL
+    AND NEW.approver_key_id IS NULL AND NEW.decision_reason IS NULL AND NEW.grant_id IS NULL
+    AND NEW.grant_token IS NULL AND NEW.grant_sha256 IS NULL AND NEW.grant_expires_at IS NULL
+    AND NEW.grant_status IS NULL AND NEW.consumed_at IS NULL AND NEW.consumer_key_id IS NULL
+    AND NEW.revoked_at IS NULL AND NEW.revoked_by_key_id IS NULL AND NEW.revoke_reason IS NULL
+  ) IS NOT TRUE THEN
+    RAISE EXCEPTION 'RHNS approval records are born pending, without a decision or grant';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS rhns_approval_born_pending ON rhns_approval_requests;
+CREATE TRIGGER rhns_approval_born_pending
+BEFORE INSERT ON rhns_approval_requests
+FOR EACH ROW EXECUTE FUNCTION rhns_approval_born_pending();
+
 DROP TRIGGER IF EXISTS rhns_approval_no_delete ON rhns_approval_requests;
 CREATE TRIGGER rhns_approval_no_delete
 BEFORE DELETE ON rhns_approval_requests

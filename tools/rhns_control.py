@@ -31,7 +31,14 @@ from audit.checkpoint import (
     verify_receipt_offline,
 )
 from governance.policy import plan_digest
-from security.credentials import KNOWN_SCOPES, KEY_ID_PATTERN, token_digest, validate_tenant_id
+from security.credentials import (
+    KEY_ID_PATTERN,
+    KNOWN_SCOPES,
+    CredentialConfigError,
+    _parse_timestamp,
+    token_digest,
+    validate_tenant_id,
+)
 from security.signing import (
     TYP_APPROVAL_GRANT,
     Keyring,
@@ -52,6 +59,11 @@ def new_credential(key_id: str, tenant: str, scopes: list[str],
     unknown = set(scopes) - KNOWN_SCOPES
     if not scopes or unknown:
         raise ValueError("choose scopes from: " + ", ".join(sorted(KNOWN_SCOPES)))
+    if not_after:
+        try:
+            _parse_timestamp(not_after, key_id)
+        except CredentialConfigError as exc:
+            raise ValueError(str(exc)) from None
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     entry: dict[str, Any] = {"key_id": key_id, "tenant_id": tenant,
                              "token_sha256": token_digest(token), "scopes": sorted(set(scopes))}

@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request, Security
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from governance.approvals import ApprovalStoreError
 from governance.service import (
     GRANT_TTL_DEFAULT,
     GRANT_TTL_MAX,
@@ -130,6 +131,10 @@ def build_control_plane_router(control_plane: ControlPlane) -> APIRouter:
             return call()
         except GovernanceError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail()) from None
+        except ApprovalStoreError:
+            raise HTTPException(status_code=503, detail={
+                "code": "approval_store_unavailable",
+                "message": "The approval store is unavailable; retry later."}) from None
 
     async def answer(call):
         return await run_in_threadpool(answer_sync, call)

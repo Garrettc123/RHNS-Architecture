@@ -136,7 +136,7 @@ def _verify_compact(token: Any, typ: str, keys: dict[str, VerificationKey]) -> d
         header = json.loads(b64url_decode(parts[0]))
         payload_bytes = b64url_decode(parts[1])
         signature = b64url_decode(parts[2])
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise SignatureInvalid("malformed_token", "token segments are not canonical base64url JSON") from None
     if not isinstance(header, dict) or set(header) != {"alg", "kid", "typ"}:
         raise SignatureInvalid("malformed_token", "header must contain exactly alg, kid and typ")
@@ -157,7 +157,7 @@ def _verify_compact(token: Any, typ: str, keys: dict[str, VerificationKey]) -> d
         raise SignatureInvalid("bad_signature", "signature does not verify") from None
     try:
         claims = json.loads(payload_bytes)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise SignatureInvalid("malformed_token", "payload is not JSON") from None
     if not isinstance(claims, dict):
         raise SignatureInvalid("malformed_token", "payload must be a JSON object")
