@@ -122,6 +122,15 @@ class GovernanceLedger:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            # One human resolution per escalation: checked inside the write
+            # transaction so two concurrent overrides cannot both land.
+            resolved = conn.execute(
+                "SELECT 1 FROM governance_ledger WHERE record_type = ? "
+                "AND proposal_id = ? AND seq > ? LIMIT 1;",
+                (LedgerRecordType.APPROVAL_OVERRIDE.value, proposal_id, int(prior["seq"])),
+            ).fetchone()
+            if resolved is not None:
+                raise ValueError(f"Proposal {proposal_id} has already been resolved by a reviewer")
             row = conn.execute(
                 "SELECT seq, entry_hash FROM governance_ledger ORDER BY seq DESC LIMIT 1;"
             ).fetchone()
