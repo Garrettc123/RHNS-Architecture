@@ -288,7 +288,7 @@ def test_forged_and_foreign_grants_are_rejected(cp):
     created = create(cp).json()
     claims = {"iss": "rhns-governance", "aud": "rhns-executor", "jti": "grt_" + "1" * 32,
               "sub": created["request_id"], "tenant_id": "garcar", "plan_digest": created["plan_digest"],
-              "actions": [], "gated_action_ids": ["send"], "approver": "ops", "requester": "agent",
+              "action_count": 1, "approver": "ops", "requester": "agent",
               "iat": 1_800_000_000, "exp": 1_800_000_900}
     forged = Keyring(generate_seed()).sign(TYP_APPROVAL_GRANT, claims)
     response = redeem(cp, forged)
@@ -303,7 +303,7 @@ def test_grant_issued_without_an_audit_entry_is_refused(cp):
     store = main.control_plane.store()
     claims = {"iss": "rhns-governance", "aud": "rhns-executor", "jti": "grt_" + "2" * 32,
               "sub": created["request_id"], "tenant_id": "garcar", "plan_digest": created["plan_digest"],
-              "actions": [], "gated_action_ids": ["send"], "approver": "ops", "requester": "agent",
+              "action_count": 1, "approver": "ops", "requester": "agent",
               "iat": 1_800_000_000, "exp": 1_800_000_900}
     token = Keyring(cp.seed).sign(TYP_APPROVAL_GRANT, claims)
     # Simulate a decision written straight to the store, bypassing the audited path.

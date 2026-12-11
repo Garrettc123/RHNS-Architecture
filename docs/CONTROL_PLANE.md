@@ -117,9 +117,8 @@ claims:
 | `iss`, `aud` | `RHNS_ISSUER` (default `rhns-governance`), `rhns-executor` |
 | `jti`, `sub` | grant id, approval request id |
 | `tenant_id` | the tenant the grant is valid for |
-| `plan_digest` | `sha256:` + hex SHA-256 of the canonical plan JSON (sorted keys, no whitespace, UTF-8). For the plan schema (no numbers) this equals RFC 8785, so any language can recompute it. |
-| `actions` | every action id and operation in the plan |
-| `gated_action_ids` | the actions that needed the human |
+| `plan_digest` | `sha256:` + hex SHA-256 of the canonical plan JSON (sorted keys, no whitespace, UTF-8). For the plan schema (no numbers) this equals RFC 8785, so any language can recompute it. It binds every action, so the grant does not list them and its size stays under 2 KiB for any valid plan. |
+| `action_count` | number of actions in the approved plan |
 | `approver`, `requester` | key ids |
 | `iat`, `exp` | Unix seconds |
 

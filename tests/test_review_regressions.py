@@ -123,7 +123,7 @@ def test_a_grant_never_authorizes_a_forbidden_plan(cp):
     request_id = forged_row(store, TRANSFER, plan_digest(TRANSFER))
     claims = {"iss": "rhns-governance", "aud": "rhns-executor", "jti": "grt_" + secrets.token_hex(16),
               "sub": request_id, "tenant_id": "garcar", "plan_digest": plan_digest(TRANSFER),
-              "actions": [], "gated_action_ids": [], "approver": "ops", "requester": "agent",
+              "action_count": 1, "approver": "ops", "requester": "agent",
               "iat": 1, "exp": 4_000_000_000}
     token = Keyring(cp["seed"]).sign(TYP_APPROVAL_GRANT, claims)
     grant_hash = __import__("hashlib").sha256(token.encode()).hexdigest()
@@ -267,3 +267,26 @@ def test_sqlite_store_constraints_hold_without_the_trigger(tmp_path):
 def test_out_of_range_stored_timestamps_do_not_break_reads():
     from governance.service import iso
     assert iso(9e12) == "9000000000000" and iso(0.0) == "1970-01-01T00:00:00Z" and iso(None) is None
+
+
+# ── second review (Vercel agent): grant size must not depend on the plan ────
+
+@pytest.mark.parametrize("char", ["a", "\u00e9", "\U0001F3E0", "\u0001"])
+def test_largest_valid_plans_still_yield_redeemable_grants(cp, char):
+    plan = {"goal": "g", "actions": [
+        {"action_id": f"{i:02d}" + char * 126, "operation": "draft", "target": "t"} for i in range(24)
+    ] + [{"action_id": char * 128, "operation": "send_sms", "target": "lead", "requires_human_approval": True}]}
+    client = cp["client"]
+    created = client.post("/approvals", json={"plan": plan}, headers=auth("agent")).json()
+    decision = client.post(f"/approvals/{created['request_id']}/decision", headers=auth("ops"), json={
+        "decision": "approve", "plan_digest": created["plan_digest"], "reason": "reviewed"}).json()
+    token = decision["grant"]["token"]
+    assert len(token) < 2048
+    redeemed = client.post("/grants/redeem", json={"grant": token, "plan": plan}, headers=auth("exec"))
+    assert redeemed.status_code == 200 and len(redeemed.json()["execution"]["authorized_once"]) == 25
+
+
+def test_misconfigured_issuer_fails_closed(cp, monkeypatch):
+    monkeypatch.setenv("RHNS_ISSUER", "bad issuer with spaces")
+    response = cp["client"].get("/audit/checkpoint", headers=auth("ops"))
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "issuer_misconfigured"

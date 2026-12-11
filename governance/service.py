@@ -69,8 +69,11 @@ DEFAULT_ISSUER = "rhns-governance"
 REQUEST_TTL_DEFAULT, REQUEST_TTL_MIN, REQUEST_TTL_MAX = 86_400, 300, 7 * 86_400
 GRANT_TTL_DEFAULT, GRANT_TTL_MIN, GRANT_TTL_MAX = 900, 60, 86_400
 REQUEST_ID_PATTERN = re.compile(r"^apr_[0-9a-f]{32}$")
-_GRANT_CLAIMS = frozenset({"iss", "aud", "jti", "sub", "tenant_id", "plan_digest", "actions",
-                           "gated_action_ids", "approver", "requester", "iat", "exp"})
+# Bounded size: the plan digest binds every action, so the grant never lists
+# them (non-ASCII action ids would otherwise push a grant past MAX_TOKEN_BYTES).
+_GRANT_CLAIMS = frozenset({"iss", "aud", "jti", "sub", "tenant_id", "plan_digest", "action_count",
+                           "approver", "requester", "iat", "exp"})
+_ISSUER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
 class GovernanceError(Exception):
@@ -94,7 +97,10 @@ def iso(timestamp: Optional[float]) -> Optional[str]:
 
 
 def issuer_from_env() -> str:
-    return os.getenv("RHNS_ISSUER", "").strip() or DEFAULT_ISSUER
+    issuer = os.getenv("RHNS_ISSUER", "").strip() or DEFAULT_ISSUER
+    if not _ISSUER_PATTERN.fullmatch(issuer):
+        raise ValueError("RHNS_ISSUER must be 1-128 letters, digits, '_', '.', ':' or '-'")
+    return issuer
 
 
 def _sha256(text: str) -> str:
@@ -172,6 +178,12 @@ class ApprovalService:
         except AuditUnavailable:
             raise GovernanceError(503, "audit_unavailable",
                                   "Audit integrity check failed or storage is unavailable.") from None
+
+    def _issuer(self) -> str:
+        try:
+            return self.cp.issuer()
+        except ValueError as exc:
+            raise GovernanceError(503, "issuer_misconfigured", str(exc)) from None
 
     def _ledger_id(self) -> str:
         try:
@@ -313,10 +325,9 @@ class ApprovalService:
             grant_id = "grt_" + secrets.token_hex(16)
             expires = int(now) + grant_ttl_seconds
             token = keyring.sign(TYP_APPROVAL_GRANT, {
-                "iss": self.cp.issuer(), "aud": AUDIENCE, "jti": grant_id, "sub": request_id,
+                "iss": self._issuer(), "aud": AUDIENCE, "jti": grant_id, "sub": request_id,
                 "tenant_id": principal.tenant_id, "plan_digest": assessment.digest,
-                "actions": [dict(item) for item in assessment.actions],
-                "gated_action_ids": [item["action_id"] for item in assessment.gated_actions],
+                "action_count": len(assessment.actions),
                 "approver": principal.key_id, "requester": record["requester_key_id"],
                 "iat": int(now), "exp": expires,
             })
@@ -418,10 +429,10 @@ class ApprovalService:
         if set(claims) != _GRANT_CLAIMS or not all(
             isinstance(claims[name], str) for name in
             ("iss", "aud", "jti", "sub", "tenant_id", "plan_digest", "approver", "requester")
-        ) or type(claims["exp"]) is not int:
+        ) or type(claims["exp"]) is not int or type(claims["action_count"]) is not int:
             raise GovernanceError(403, "grant_invalid", "Grant claims are malformed.",
                                   {"reason": "malformed_claims"})
-        if claims["aud"] != AUDIENCE or claims["iss"] != self.cp.issuer():
+        if claims["aud"] != AUDIENCE or claims["iss"] != self._issuer():
             raise GovernanceError(403, "grant_invalid", "Grant was issued for another audience or issuer.",
                                   {"reason": "wrong_audience_or_issuer"})
         if claims["tenant_id"] != principal.tenant_id:
@@ -437,9 +448,11 @@ class ApprovalService:
         if not hmac.compare_digest(presented_digest.encode(), claims["plan_digest"].encode()):
             raise GovernanceError(403, "grant_plan_mismatch",
                                   "The plan differs from the plan that was approved.")
-        if assess_for_approval(plan).blocking:
+        presented = assess_for_approval(plan)
+        if presented.blocking:
             raise GovernanceError(403, "plan_not_approvable",
                                   "This plan contains actions no approval can authorize.")
+        actions = [dict(item) for item in presented.actions]
         record = store.get_by_grant(principal.tenant_id, claims["jti"])
         if record is None or record["status"] != STATUS_APPROVED or not hmac.compare_digest(
                 (record["grant_token"] or "").encode(), token.encode()):
@@ -457,7 +470,7 @@ class ApprovalService:
         result = {
             "valid": True, "consumed": False, "grant_id": claims["jti"],
             "request_id": claims["sub"], "tenant_id": principal.tenant_id,
-            "plan_digest": claims["plan_digest"], "actions": claims["actions"],
+            "plan_digest": claims["plan_digest"], "actions": actions,
             "approver_key_id": claims["approver"], "expires_at": iso(float(claims["exp"])),
             "issuance_audit": {"index": issued.index, "hash": issued.hash},
         }
@@ -475,14 +488,14 @@ class ApprovalService:
                                   "The grant was consumed, revoked or expired first.")
         return {**result, "consumed": True, "audit": audit,
                 "execution": {"performed": False,
-                              "authorized_once": [item["action_id"] for item in claims["actions"]],
+                              "authorized_once": [item["action_id"] for item in actions],
                               "note": "RHNS authorizes; the executor performs exactly this plan once."}}
 
     # ── audit evidence ─────────────────────────────────────────────────────
     def checkpoint(self) -> dict[str, Any]:
         keyring = self._keyring(sign=True)
         entries = self._entries()
-        claims = checkpoint_claims(entries, issuer=self.cp.issuer(), ledger=self._ledger_id(),
+        claims = checkpoint_claims(entries, issuer=self._issuer(), ledger=self._ledger_id(),
                                    now=self.cp.clock())
         return {"checkpoint": keyring.sign(TYP_AUDIT_CHECKPOINT, claims), "claims": claims}
 
@@ -492,7 +505,7 @@ class ApprovalService:
             claims = validate_claims(keyring.verify(token, TYP_AUDIT_CHECKPOINT))
         except SignatureInvalid as exc:
             raise GovernanceError(422, "checkpoint_invalid", str(exc), {"reason": exc.code}) from None
-        if claims["ledger"] != self._ledger_id() or claims["iss"] != self.cp.issuer():
+        if claims["ledger"] != self._ledger_id() or claims["iss"] != self._issuer():
             raise GovernanceError(422, "checkpoint_foreign", "The checkpoint is for another ledger.")
         return {**compare_with_ledger(claims, self._entries()), "ledger": claims["ledger"]}
 
@@ -502,7 +515,7 @@ class ApprovalService:
         if not 0 <= from_size <= len(entries):
             raise GovernanceError(422, "size_out_of_range",
                                   f"from_size must be between 0 and {len(entries)}.")
-        claims = checkpoint_claims(entries, issuer=self.cp.issuer(), ledger=self._ledger_id(),
+        claims = checkpoint_claims(entries, issuer=self._issuer(), ledger=self._ledger_id(),
                                    now=self.cp.clock())
         return {"from_size": from_size, "to_size": len(entries),
                 "proof": build_consistency(entries, from_size),
@@ -514,6 +527,6 @@ class ApprovalService:
         payload = entries[index].payload if 0 <= index < len(entries) else None
         if not isinstance(payload, dict) or payload.get("tenant_id") != principal.tenant_id:
             raise GovernanceError(404, "receipt_not_found", "No audit entry with that index for this tenant.")
-        claims = checkpoint_claims(entries, issuer=self.cp.issuer(), ledger=self._ledger_id(),
+        claims = checkpoint_claims(entries, issuer=self._issuer(), ledger=self._ledger_id(),
                                    now=self.cp.clock())
         return build_receipt(entries, index, keyring.sign(TYP_AUDIT_CHECKPOINT, claims))
