@@ -97,3 +97,5 @@ async def read_bounded_json(request, max_bytes: int = DEFAULT_MAX_BODY_BYTES):
         return json.loads(b"".join(chunks))
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Request body must be valid JSON.") from None
+    except RecursionError:
+        raise HTTPException(status_code=400, detail="Request body nests too deeply.") from None

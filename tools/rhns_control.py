@@ -18,6 +18,8 @@ import json
 import os
 import secrets
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -44,7 +46,7 @@ TOKEN_PREFIX = "rhns_"  # lets secret scanners recognise leaked RHNS credentials
 
 def new_credential(key_id: str, tenant: str, scopes: list[str],
                    not_after: Optional[str] = None) -> dict[str, Any]:
-    if not KEY_ID_PATTERN.match(key_id):
+    if not KEY_ID_PATTERN.fullmatch(key_id) or key_id == "legacy":
         raise ValueError("key_id must be 1-64 letters, digits, '_', '.', ':' or '-'")
     validate_tenant_id(tenant)
     unknown = set(scopes) - KNOWN_SCOPES
@@ -70,14 +72,23 @@ def new_signing_key() -> dict[str, Any]:
                     "public_key to RHNS_SIGNING_RETIRED_PUBLIC_KEYS until its grants expire."}
 
 
-def verify_grant(token: str, plan: Any, jwks: dict[str, Any]) -> dict[str, Any]:
-    """Offline grant check for executors. Signature, type and plan only: expiry,
-    single use and revocation need the live POST /grants/redeem."""
+def verify_grant(token: str, plan: Any, jwks: dict[str, Any],
+                 now: Optional[float] = None) -> dict[str, Any]:
+    """Offline grant pre-check for executors: signature, audience, expiry and plan.
+
+    Single use and revocation can only be checked live, by POST /grants/redeem.
+    """
     claims = verify_with_jwks(token, TYP_APPROVAL_GRANT, jwks)
+    if claims.get("aud") != "rhns-executor":
+        raise SignatureInvalid("wrong_audience", "grant is not addressed to rhns-executor")
+    expires = claims.get("exp")
+    if type(expires) is not int or expires <= (time.time() if now is None else now):
+        raise SignatureInvalid("grant_expired", "grant has expired")
     if claims.get("plan_digest") != plan_digest(plan):
         raise SignatureInvalid("grant_plan_mismatch", "plan differs from the approved plan")
     return {"valid": True, "grant_id": claims.get("jti"), "tenant_id": claims.get("tenant_id"),
-            "expires": claims.get("exp"), "offline_only": True}
+            "expires": expires, "offline_only": True,
+            "still_required": "POST /grants/redeem with consume=true (single use, revocation)"}
 
 
 def anchor(fetch_json: Callable[[str], Any], directory: Path) -> dict[str, Any]:
@@ -116,16 +127,25 @@ def anchor(fetch_json: Callable[[str], Any], directory: Path) -> dict[str, Any]:
             "consistent_with_previous": True if link else None}
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib would replay the Authorization header to the redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused: the bearer token "
+                                     "is never forwarded", headers, fp)
+
+
 def _http_fetcher(base_url: str, token: str) -> Callable[[str], Any]:
     parsed = urllib.parse.urlparse(base_url)
     local = parsed.hostname in {"127.0.0.1", "localhost", "::1"}
     if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
         raise ValueError("--url must be https (plain http is allowed only for localhost)")
+    opener = urllib.request.build_opener(_RefuseRedirects)
 
     def fetch(path: str) -> Any:
         request = urllib.request.Request(base_url.rstrip("/") + path, headers={
             "Authorization": f"Bearer {token}", "Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with opener.open(request, timeout=15) as response:
             return json.loads(response.read())
 
     return fetch

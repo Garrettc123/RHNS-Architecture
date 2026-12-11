@@ -1,15 +1,21 @@
 """HTTP routes for approvals, execution grants and signed audit evidence.
 
 Every protected route rate-limits first (so failed authentication is bounded),
-then authenticates and checks scope, and only then reads the body. Bodies are
-capped at 64 KiB and validated strictly (exact JSON types, no unknown fields).
-Validation errors never echo submitted values.
+then authenticates and checks scope, and only then reads the body, the query
+string or a numeric path value. Nothing an unauthenticated caller sends is
+parsed, validated or echoed beyond the 64 KiB body cap. Bodies are validated
+strictly (exact JSON types, no unknown fields), and errors never echo input.
+
+Rate limiting, authentication and every store or ledger call can block on
+I/O, so they run in the threadpool, never on the event loop.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request, Security
+from fastapi import APIRouter, HTTPException, Request, Security
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from governance.service import (
@@ -36,6 +42,8 @@ from security.rate_limit import enforce_rate_limit
 from security.signing import MAX_TOKEN_BYTES, SigningUnavailable
 
 _STRICT = ConfigDict(extra="forbid", strict=True)
+_STATUSES = frozenset({"pending", "approved", "rejected", "expired"})
+_NON_NEGATIVE = re.compile(r"[0-9]{1,10}")
 
 
 class ApprovalRequestBody(BaseModel):
@@ -76,6 +84,16 @@ def _documented(model: type[BaseModel]) -> dict[str, Any]:
         "application/json": {"schema": model.model_json_schema()}}}}
 
 
+def _query(*params: tuple[str, dict[str, Any], bool]) -> dict[str, Any]:
+    """Document query parameters that are parsed by hand after authentication."""
+    return {"parameters": [{"name": name, "in": "query", "required": required, "schema": schema}
+                           for name, schema, required in params]}
+
+
+def _non_negative(value: Optional[str]) -> Optional[int]:
+    return int(value) if value is not None and _NON_NEGATIVE.fullmatch(value) else None
+
+
 _SECURED = [Security(bearer_scheme)]
 
 
@@ -83,7 +101,7 @@ def build_control_plane_router(control_plane: ControlPlane) -> APIRouter:
     service = ApprovalService(control_plane)
     router = APIRouter(tags=["rhns-control-plane"])
 
-    def guard(request: Request, *scopes: str) -> Principal:
+    def guard_sync(request: Request, scopes: tuple[str, ...]) -> Principal:
         enforce_rate_limit(control_plane.rate_limiter(), request,
                            authenticated=bearer_token_is_valid(request))
         principal = require_bearer_token(request)
@@ -93,6 +111,9 @@ def build_control_plane_router(control_plane: ControlPlane) -> APIRouter:
                 detail=f"Credential '{principal.key_id}' lacks the {' or '.join(scopes)} scope.",
             )
         return principal
+
+    async def guard(request: Request, *scopes: str) -> Principal:
+        return await run_in_threadpool(guard_sync, request, scopes)
 
     async def body(request: Request, model: type[BaseModel]) -> Any:
         raw = await read_bounded_json(request)
@@ -104,84 +125,100 @@ def build_control_plane_router(control_plane: ControlPlane) -> APIRouter:
                 for item in exc.errors(include_url=False, include_input=False)
             ]) from None
 
-    def answer(call):
+    def answer_sync(call):
         try:
             return call()
         except GovernanceError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail()) from None
 
+    async def answer(call):
+        return await run_in_threadpool(answer_sync, call)
+
     @router.post("/approvals", status_code=201, dependencies=_SECURED,
                  openapi_extra=_documented(ApprovalRequestBody))
     async def create_approval(request: Request) -> dict[str, Any]:
         """Ask a human to authorize a plan that policy alone may not approve."""
-        principal = guard(request, SCOPE_APPROVAL_REQUEST)
+        principal = await guard(request, SCOPE_APPROVAL_REQUEST)
         data = await body(request, ApprovalRequestBody)
-        return answer(lambda: service.request(principal, plan=data.plan,
-                                              ttl_seconds=data.ttl_seconds, note=data.note))
+        return await answer(lambda: service.request(principal, plan=data.plan,
+                                                    ttl_seconds=data.ttl_seconds, note=data.note))
 
-    @router.get("/approvals", dependencies=_SECURED)
-    def list_approvals(request: Request,
-                       status: Optional[Literal["pending", "approved", "rejected", "expired"]] = None,
-                       limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-        principal = guard(request, SCOPE_APPROVAL_REQUEST, SCOPE_APPROVAL_DECIDE)
-        return answer(lambda: service.list(principal, status=status, limit=limit))
+    @router.get("/approvals", dependencies=_SECURED, openapi_extra=_query(
+        ("status", {"type": "string", "enum": sorted(_STATUSES)}, False),
+        ("limit", {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, False)))
+    async def list_approvals(request: Request) -> dict[str, Any]:
+        principal = await guard(request, SCOPE_APPROVAL_REQUEST, SCOPE_APPROVAL_DECIDE)
+        status = request.query_params.get("status")
+        raw_limit = request.query_params.get("limit")
+        limit = 50 if raw_limit is None else _non_negative(raw_limit)
+        if (status is not None and status not in _STATUSES) or limit is None or not 1 <= limit <= 200:
+            raise HTTPException(status_code=422, detail=(
+                "status must be pending, approved, rejected or expired; limit must be 1 to 200."))
+        return await answer(lambda: service.list(principal, status=status, limit=limit))
 
     @router.get("/approvals/{request_id}", dependencies=_SECURED)
-    def get_approval(request_id: str, request: Request) -> dict[str, Any]:
-        principal = guard(request, SCOPE_APPROVAL_REQUEST, SCOPE_APPROVAL_DECIDE)
-        return answer(lambda: service.get(principal, request_id))
+    async def get_approval(request_id: str, request: Request) -> dict[str, Any]:
+        principal = await guard(request, SCOPE_APPROVAL_REQUEST, SCOPE_APPROVAL_DECIDE)
+        return await answer(lambda: service.get(principal, request_id))
 
     @router.post("/approvals/{request_id}/decision", dependencies=_SECURED,
                  openapi_extra=_documented(DecisionBody))
     async def decide_approval(request_id: str, request: Request) -> dict[str, Any]:
         """Approve or reject. Approving returns a signed, single-use, short-lived grant."""
-        principal = guard(request, SCOPE_APPROVAL_DECIDE)
+        principal = await guard(request, SCOPE_APPROVAL_DECIDE)
         data = await body(request, DecisionBody)
-        return answer(lambda: service.decide(
+        return await answer(lambda: service.decide(
             principal, request_id, decision=data.decision, digest=data.plan_digest,
             reason=data.reason, grant_ttl_seconds=data.grant_ttl_seconds))
 
     @router.post("/approvals/{request_id}/revoke", dependencies=_SECURED,
                  openapi_extra=_documented(RevokeBody))
     async def revoke_grant(request_id: str, request: Request) -> dict[str, Any]:
-        principal = guard(request, SCOPE_APPROVAL_DECIDE)
+        principal = await guard(request, SCOPE_APPROVAL_DECIDE)
         data = await body(request, RevokeBody)
-        return answer(lambda: service.revoke(principal, request_id, reason=data.reason))
+        return await answer(lambda: service.revoke(principal, request_id, reason=data.reason))
 
     @router.post("/grants/redeem", dependencies=_SECURED, openapi_extra=_documented(RedeemBody))
     async def redeem_grant(request: Request) -> dict[str, Any]:
         """Verify a grant against the exact plan; with consume=true, use it up (once)."""
-        principal = guard(request, SCOPE_GRANT_REDEEM)
+        principal = await guard(request, SCOPE_GRANT_REDEEM)
         data = await body(request, RedeemBody)
-        return answer(lambda: service.redeem(principal, token=data.grant, plan=data.plan,
-                                             consume=data.consume))
+        return await answer(lambda: service.redeem(principal, token=data.grant, plan=data.plan,
+                                                   consume=data.consume))
 
     @router.get("/audit/checkpoint", dependencies=_SECURED)
-    def audit_checkpoint(request: Request) -> dict[str, Any]:
+    async def audit_checkpoint(request: Request) -> dict[str, Any]:
         """A signed statement of the ledger's current size, Merkle root and chain tip."""
-        guard(request, SCOPE_AUDIT_READ)
-        return answer(service.checkpoint)
+        await guard(request, SCOPE_AUDIT_READ)
+        return await answer(service.checkpoint)
 
     @router.post("/audit/checkpoint/verify", dependencies=_SECURED,
                  openapi_extra=_documented(CheckpointVerifyBody))
     async def audit_checkpoint_verify(request: Request) -> dict[str, Any]:
         """Is the live ledger an append-only extension of this earlier checkpoint?"""
-        guard(request, SCOPE_AUDIT_READ)
+        await guard(request, SCOPE_AUDIT_READ)
         data = await body(request, CheckpointVerifyBody)
-        return answer(lambda: service.verify_checkpoint(data.checkpoint))
+        return await answer(lambda: service.verify_checkpoint(data.checkpoint))
 
-    @router.get("/audit/consistency", dependencies=_SECURED)
-    def audit_consistency(request: Request,
-                          from_size: int = Query(ge=0, le=10**9)) -> dict[str, Any]:
+    @router.get("/audit/consistency", dependencies=_SECURED, openapi_extra=_query(
+        ("from_size", {"type": "integer", "minimum": 0}, True)))
+    async def audit_consistency(request: Request) -> dict[str, Any]:
         """RFC 9162 consistency proof from an earlier size to a fresh signed checkpoint."""
-        guard(request, SCOPE_AUDIT_READ)
-        return answer(lambda: service.consistency(from_size))
+        await guard(request, SCOPE_AUDIT_READ)
+        from_size = _non_negative(request.query_params.get("from_size"))
+        if from_size is None:
+            raise HTTPException(status_code=422, detail="from_size must be a non-negative integer.")
+        return await answer(lambda: service.consistency(from_size))
 
     @router.get("/audit/receipts/{index}", dependencies=_SECURED)
-    def audit_receipt(index: int, request: Request) -> dict[str, Any]:
+    async def audit_receipt(index: str, request: Request) -> dict[str, Any]:
         """A self-verifying receipt for one of the caller's tenant's audit entries."""
-        principal = guard(request, SCOPE_AUDIT_READ)
-        return answer(lambda: service.receipt(principal, index))
+        principal = await guard(request, SCOPE_AUDIT_READ)
+        position = _non_negative(index)
+        if position is None:
+            raise HTTPException(status_code=404, detail={
+                "code": "receipt_not_found", "message": "No audit entry with that index for this tenant."})
+        return await answer(lambda: service.receipt(principal, position))
 
     @router.get("/.well-known/jwks.json")
     def jwks() -> dict[str, Any]:

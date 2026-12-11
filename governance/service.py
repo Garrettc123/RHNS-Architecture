@@ -84,9 +84,13 @@ class GovernanceError(Exception):
 
 
 def iso(timestamp: Optional[float]) -> Optional[str]:
+    """ISO 8601 UTC, or the raw epoch seconds if a stored value is out of range."""
     if timestamp is None:
         return None
-    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        return datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        return f"{timestamp:.0f}"
 
 
 def issuer_from_env() -> str:
@@ -95,6 +99,13 @@ def issuer_from_env() -> str:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _digest_or_none(plan: Any) -> Optional[str]:
+    try:
+        return plan_digest(plan)
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 @dataclass
@@ -170,7 +181,7 @@ class ApprovalService:
 
     def _record(self, store, principal: Principal, request_id: str) -> dict[str, Any]:
         record = (store.get(principal.tenant_id, request_id)
-                  if REQUEST_ID_PATTERN.match(request_id) else None)
+                  if REQUEST_ID_PATTERN.fullmatch(request_id) else None)
         if record is None:
             raise GovernanceError(404, "approval_not_found", "No such approval request for this tenant.")
         return record
@@ -184,7 +195,11 @@ class ApprovalService:
                                   "The audit entry was written but the change was not stored; "
                                   "a compensating audit note records this.") from None
 
-    def view(self, record: dict[str, Any], *, include_plan: bool = True) -> dict[str, Any]:
+    def view(self, record: dict[str, Any], *, include_plan: bool = True,
+             viewer: Optional[Principal] = None) -> dict[str, Any]:
+        """Public view of a record. The grant token is shown only to the key that
+        requested the approval (it hands the token to its executor), only on a
+        single-record read, and only while the grant is active."""
         now = self.cp.clock()
         status = record["status"]
         if status == STATUS_PENDING and record["expires_at"] <= now:
@@ -198,7 +213,9 @@ class ApprovalService:
                 "grant_id": record["grant_id"],
                 "status": grant_status,
                 "expires_at": iso(record["grant_expires_at"]),
-                "token": record["grant_token"] if grant_status == GRANT_ACTIVE else None,
+                "token": record["grant_token"] if (
+                    grant_status == GRANT_ACTIVE and include_plan and viewer is not None
+                    and viewer.key_id == record["requester_key_id"]) else None,
                 "consumed_at": iso(record["consumed_at"]),
                 "consumer_key_id": record["consumer_key_id"],
                 "revoked_at": iso(record["revoked_at"]),
@@ -224,6 +241,8 @@ class ApprovalService:
         }
         if include_plan:
             view["plan"] = record["plan"]
+            view["plan_matches_digest"] = (
+                record["plan"] is not None and _digest_or_none(record["plan"]) == record["plan_digest"])
         return view
 
     # ── approvals ──────────────────────────────────────────────────────────
@@ -262,7 +281,7 @@ class ApprovalService:
                 "expires_at": iso(now + ttl_seconds), "audit": audit}
 
     def get(self, principal: Principal, request_id: str) -> dict[str, Any]:
-        return self.view(self._record(self._store(), principal, request_id))
+        return self.view(self._record(self._store(), principal, request_id), viewer=principal)
 
     def list(self, principal: Principal, *, status: Optional[str], limit: int) -> dict[str, Any]:
         store = self._store()
@@ -287,6 +306,7 @@ class ApprovalService:
         if not hmac.compare_digest(digest.encode(), record["plan_digest"].encode()):
             raise GovernanceError(409, "plan_digest_mismatch",
                                   "plan_digest does not match the request; review the stored plan.")
+        assessment = self._verified_request(record, principal)
 
         grant = None
         if decision == "approve":
@@ -294,9 +314,9 @@ class ApprovalService:
             expires = int(now) + grant_ttl_seconds
             token = keyring.sign(TYP_APPROVAL_GRANT, {
                 "iss": self.cp.issuer(), "aud": AUDIENCE, "jti": grant_id, "sub": request_id,
-                "tenant_id": principal.tenant_id, "plan_digest": record["plan_digest"],
-                "actions": record["actions"],
-                "gated_action_ids": [item["action_id"] for item in record["gated_actions"]],
+                "tenant_id": principal.tenant_id, "plan_digest": assessment.digest,
+                "actions": [dict(item) for item in assessment.actions],
+                "gated_action_ids": [item["action_id"] for item in assessment.gated_actions],
                 "approver": principal.key_id, "requester": record["requester_key_id"],
                 "iat": int(now), "exp": expires,
             })
@@ -332,6 +352,40 @@ class ApprovalService:
             },
             "audit": audit,
         }
+
+    def _verified_request(self, record: dict[str, Any], principal: Principal):
+        """Re-derive the request from its stored plan before anyone decides it.
+
+        The approver sees the stored plan, so it must hash to the stored digest,
+        still be approvable, match the stored action summary, and have been
+        created through the audited API. A row written straight into the store
+        (for example with a leaked runtime database credential) fails here.
+        """
+        reference = {"request_id": record["request_id"], "tenant_id": principal.tenant_id}
+        if record["plan"] is None:
+            raise GovernanceError(409, "plan_unavailable",
+                                  "The plan body was purged; this request can no longer be decided.")
+        assessment = assess_for_approval(record["plan"])
+        consistent = (
+            assessment.digest == record["plan_digest"] and assessment.approvable
+            and [dict(item) for item in assessment.gated_actions] == record["gated_actions"]
+            and [dict(item) for item in assessment.actions] == record["actions"]
+        )
+        if not consistent:
+            self._note("approval_request_integrity_failed", reference)
+            raise GovernanceError(409, "request_integrity_failed",
+                                  "The stored request does not match its plan; it cannot be decided.")
+        requested = find_entry(
+            self._entries(), GOVERNANCE_MODULE, "approval_requested",
+            lambda p: p.get("request_id") == record["request_id"]
+            and p.get("tenant_id") == principal.tenant_id
+            and p.get("plan_digest") == record["plan_digest"]
+            and p.get("requester_key_id") == record["requester_key_id"])
+        if requested is None:
+            self._note("approval_request_unaudited", reference)
+            raise GovernanceError(409, "request_unaudited",
+                                  "The request is not in the verified audit ledger; it cannot be decided.")
+        return assessment
 
     def revoke(self, principal: Principal, request_id: str, *, reason: str) -> dict[str, Any]:
         store = self._store()
@@ -378,11 +432,14 @@ class ApprovalService:
             raise GovernanceError(403, "grant_expired", "The grant has expired.")
         try:
             presented_digest = plan_digest(plan)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             raise GovernanceError(422, "plan_invalid", "The plan must be finite JSON.") from None
         if not hmac.compare_digest(presented_digest.encode(), claims["plan_digest"].encode()):
             raise GovernanceError(403, "grant_plan_mismatch",
                                   "The plan differs from the plan that was approved.")
+        if assess_for_approval(plan).blocking:
+            raise GovernanceError(403, "plan_not_approvable",
+                                  "This plan contains actions no approval can authorize.")
         record = store.get_by_grant(principal.tenant_id, claims["jti"])
         if record is None or record["status"] != STATUS_APPROVED or not hmac.compare_digest(
                 (record["grant_token"] or "").encode(), token.encode()):

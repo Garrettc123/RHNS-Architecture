@@ -100,7 +100,9 @@ approval is refused here (`approval_not_required`): send it to `POST /reason`.
 | Expiry | Requests: 24 h default (5 min to 7 days). Grants: 15 min default (1 min to 24 h). |
 | Single use | Redemption with `consume: true` succeeds once, even under concurrent attempts (row-level conditional update; tested with 8 parallel replicas on PostgreSQL). |
 | Revocation | `POST /approvals/{id}/revoke` kills an unused grant. |
-| Plan binding | Redemption recomputes the presented plan's digest; any change is 403 `grant_plan_mismatch`. |
+| Plan binding | Redemption recomputes the presented plan's digest; any change is 403 `grant_plan_mismatch`. It also re-checks policy, so a never-approvable plan is refused even with a grant. |
+| Request integrity | Before a decision, the stored plan must hash to the stored digest, still be approvable, and match an `approval_requested` audit entry. A row written straight into the store cannot be decided. |
+| Token visibility | Only the key that requested an approval can read its grant token, through `GET /approvals/{id}`. Approvers receive it once in the decision response. Lists never include tokens. |
 | Audit first | Every transition is written to the verified hash chain **before** the store changes. No audit, no change. |
 | Audited grants only | A grant is honoured only if its issuance (grant id and token hash) is in the verified ledger. |
 | Forward-only records | SQLite and PostgreSQL triggers forbid deletes, rewrites of what was requested or decided, and any grant transition other than active to consumed or revoked, even for the table owner. |
@@ -152,7 +154,10 @@ The existing ledger is a SHA-256 hash chain. This release adds an RFC 9162
 - `GET /audit/consistency?from_size=n` returns a consistency proof from size
   `n` to a fresh checkpoint, verifiable with no ledger access.
 - `GET /audit/receipts/{index}` returns one entry of the caller's tenant with
-  an inclusion proof and a checkpoint. It discloses no other entry.
+  an inclusion proof and a checkpoint. It discloses no other entry's content.
+  It does include `prev_hash`, the hash of the preceding entry, which may belong
+  to another tenant. That hash commits to the entry's content and a precise
+  timestamp; it reveals neither.
 
 All of it verifies offline with the public keys
 (`audit/checkpoint.py: verify_*_offline`, or `tools/rhns_control.py`).
@@ -185,8 +190,10 @@ did not misbehave **before** the first anchor.
 | `postgres` | `RHNS_RATE_LIMIT_DATABASE_URL` (`rhns_rate_limits`) | every replica |
 
 The PostgreSQL backend row-locks each bucket and refills with the database
-clock, so replica clock skew cannot mint tokens. Shared stores fail closed
-(503) when unreachable. Idle buckets are deleted every 1,000 requests. The
+clock, so replica clock skew cannot mint tokens. It reuses pooled connections:
+at most 8 open per process, with idle connections re-checked before reuse. It
+runs in the threadpool, so a slow database never stalls the event loop. Shared
+stores fail closed (503) when unreachable or when the pool is exhausted. Idle buckets are deleted every 1,000 requests. The
 limit is per credential (or per client host for unauthenticated calls), not per
 tenant.
 
@@ -202,6 +209,10 @@ tenant.
 | `RHNS_APPROVALS_DATABASE_URL` / `RHNS_APPROVALS_DB_PATH` | approval store (PostgreSQL or SQLite file) |
 | `RHNS_RATE_LIMIT_BACKEND`, `RHNS_RATE_LIMIT_DB_PATH`, `RHNS_RATE_LIMIT_DATABASE_URL` | shared rate limiting |
 | `RHNS_ADAPTER_TENANT_ID` | the one tenant `rhns_adapter`'s ledger serves |
+
+`rhns_adapter`'s `/v1/governance/approve` now needs an `approval:decide` key of
+that tenant. `reviewer_id` must equal the key id, the key that submitted the
+proposal cannot approve it, and each escalation resolves once.
 
 With `RHNS_REQUIRE_PERSISTENT_AUDIT` on (the default), approvals refuse to run
 on an in-memory store or ledger (503).
@@ -248,12 +259,33 @@ Does not protect against:
   holders.
 - Content risk inside an approved plan (wording, consent, legality). The policy
   is a fixed operation allowlist, not a content reviewer.
-- Ledger verification is O(n) per request, as before this release. That is fine
-  for tens of thousands of entries. Incremental verification is future work.
+- Ledger verification is O(n) per write, as before this release: every audited
+  write re-verifies the whole chain before and after appending, and deciding or
+  redeeming also scans for the matching audit entry. Measured in the development
+  sandbox with a 20,000-entry SQLite ledger, `POST /approvals` took about 0.8 s.
+  That work runs in the threadpool, so other requests keep flowing (the longest
+  event-loop stall measured was 28 ms). A 0.125 vCPU Railway service will be
+  several times slower. Incremental verification, with a periodic full pass and
+  anchoring, should land before the ledger reaches a few thousand entries.
+
+**A leaked runtime database credential** (`rhns_audit_runtime`, without the
+signing key) cannot mint a grant, change a decision, move a grant backwards or
+delete anything: the triggers and `CHECK` constraints forbid it, even when
+`NULL` is involved. A row inserted directly into the approval store cannot be
+decided. Before a decision, the server re-derives the request from its stored
+plan (digest, approvability, action summary) and requires the matching
+`approval_requested` audit entry. Redemption re-checks policy on the presented
+plan, so no grant ever authorizes `charge`, `transfer`, `purchase`, `deploy`,
+`delete` or `execute`. What that credential **can** do: read approval data,
+create pending requests (a person still reviews the real plan), and append
+well-formed entries to the hash chain, which needs no key. Anchored checkpoints
+detect rewrites of anchored history, not appends.
 
 ## Verification
 
 `tests/test_credentials.py`, `test_signing.py`, `test_approvals.py`,
+`test_review_regressions.py` (one test per finding of an independent security
+review),
 `test_merkle.py` (exhaustive proofs for every tree up to 33 leaves),
 `test_audit_evidence.py`, `test_shared_rate_limit.py` (including a
 multi-process SQLite run), `test_adapter_auth.py`, `test_rhns_control.py`, and

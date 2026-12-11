@@ -78,18 +78,90 @@ def test_runtime_role_is_least_privilege(runtime_url):
                 db.execute(statement)
 
 
+def test_null_grant_states_are_blocked_for_the_runtime_role(runtime_url):
+    """Review finding 1a: NULL must not slip through three-valued logic."""
+    store = PostgresApprovalStore(runtime_url)
+    tenant, now = "pg-null-" + secrets.token_hex(4), time.time()
+    approved_id, _ = _approved_grant(store, tenant, now)
+    pending_id = "apr_" + secrets.token_hex(16)
+    store.create({"request_id": pending_id, "tenant_id": tenant, "requester_key_id": "agent",
+                  "plan_digest": "sha256:" + "c" * 64, "plan": PLAN, "gated_actions": [], "actions": [],
+                  "note": None, "status": "pending", "created_at": now, "expires_at": now + 3600})
+    with psycopg.connect(runtime_url, autocommit=True) as db:
+        for statement, request_id in (
+            ("UPDATE rhns_approval_requests SET grant_status = NULL WHERE request_id = %s", approved_id),
+            ("UPDATE rhns_approval_requests SET grant_status = 'consumed' WHERE request_id = %s", pending_id),
+            ("UPDATE rhns_approval_requests SET grant_status = 'revoked' WHERE request_id = %s", pending_id),
+            ("UPDATE rhns_approval_requests SET status = 'approved' WHERE request_id = %s", pending_id),
+        ):
+            with pytest.raises((psycopg.errors.RaiseException, psycopg.errors.CheckViolation)):
+                db.execute(statement, (request_id,))
+    assert store.revoke(tenant, approved_id, revoked_by_key_id="ops", reason="stop", now=now) is True
+
+
+def test_trigger_alone_blocks_null_paths_without_the_check_constraints(runtime_url):
+    """Each layer holds by itself: drop the CHECKs (in a rolled-back transaction)."""
+    store = PostgresApprovalStore(runtime_url)
+    tenant, now = "pg-layer-" + secrets.token_hex(4), time.time()
+    approved_id, _ = _approved_grant(store, tenant, now)
+    with psycopg.connect(ADMIN_URL) as db:
+        with db.transaction():
+            db.execute("ALTER TABLE rhns_approval_requests DROP CONSTRAINT rhns_approval_grant_shape")
+            db.execute("ALTER TABLE rhns_approval_requests "
+                       "DROP CONSTRAINT rhns_approval_grant_only_when_approved")
+            for statement in (
+                "UPDATE rhns_approval_requests SET grant_status = NULL WHERE request_id = %s",
+                "UPDATE rhns_approval_requests SET grant_status = NULL, grant_id = NULL WHERE request_id = %s",
+            ):
+                with pytest.raises(psycopg.errors.RaiseException):
+                    with db.transaction():  # savepoint, so the outer transaction survives
+                        db.execute(statement, (approved_id,))
+            raise psycopg.Rollback()  # restore the constraints
+
+
+def test_pool_bounds_connections_and_recovers_from_killed_connections(runtime_url):
+    from security.pg_pool import ConnectionPool, PoolExhausted
+
+    pool = ConnectionPool(runtime_url, max_size=1, max_idle=1, acquire_timeout=0.2, idle_check_after=0)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with pool.transaction() as cur:
+            cur.execute("SELECT 1")
+            holding.set()
+            release.wait(10)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    holding.wait(10)
+    with pytest.raises(PoolExhausted):
+        with pool.transaction():
+            pass
+    release.set()
+    worker.join(10)
+
+    with psycopg.connect(ADMIN_URL, autocommit=True) as db:  # the server drops every runtime connection
+        db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                   "WHERE usename = 'rhns_audit_runtime' AND pid <> pg_backend_pid()")
+    with pool.transaction() as cur:  # the idle check replaces the dead connection
+        cur.execute("SELECT 1")
+        assert cur.fetchone() == (1,)
+    pool.close()
+
+
 def test_forward_only_trigger_binds_even_the_table_owner(runtime_url):
     store = PostgresApprovalStore(runtime_url)
     request_id, _ = _approved_grant(store, "pg-owner-" + secrets.token_hex(4), time.time())
     with psycopg.connect(ADMIN_URL, autocommit=True) as db:
         for statement in (
+            "UPDATE rhns_approval_requests SET grant_status = NULL WHERE request_id = %s",
             "UPDATE rhns_approval_requests SET status = 'pending' WHERE request_id = %s",
             "UPDATE rhns_approval_requests SET grant_status = 'revoked', grant_token = 'x' WHERE request_id = %s",
             "UPDATE rhns_approval_requests SET tenant_id = 'other' WHERE request_id = %s",
             "UPDATE rhns_approval_requests SET approver_key_id = 'mallory' WHERE request_id = %s",
             "DELETE FROM rhns_approval_requests WHERE request_id = %s",
         ):
-            with pytest.raises(psycopg.errors.RaiseException):
+            with pytest.raises((psycopg.errors.RaiseException, psycopg.errors.CheckViolation)):
                 db.execute(statement, (request_id,))
         with pytest.raises(psycopg.errors.RaiseException):
             db.execute("TRUNCATE rhns_approval_requests")

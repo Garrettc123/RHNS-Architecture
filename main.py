@@ -10,6 +10,7 @@ import os
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Security
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from audit.ledger import AuditLedger, SQLiteAuditLedger
@@ -188,7 +189,8 @@ def capabilities() -> dict[str, Any]:
             "approval_grants": {"state": grants_state,
                                 "endpoints": ["POST /approvals", "POST /approvals/{id}/decision",
                                               "POST /grants/redeem"],
-                                "verified_by": ["tests/test_approvals.py"]},
+                                "verified_by": ["tests/test_approvals.py",
+                                                "tests/test_review_regressions.py"]},
             "signed_audit_checkpoints": {
                 "state": "active" if signing["state"] == "active" else "not_configured",
                 "endpoints": ["GET /audit/checkpoint", "GET /audit/consistency",
@@ -275,23 +277,17 @@ async def _read_bounded_json(request: Request) -> Any:
         return json.loads(b"".join(chunks))
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Request body must be valid JSON.")
+    except RecursionError:
+        raise HTTPException(status_code=400, detail="Request body nests too deeply.") from None
 
 
-@app.post("/reason", dependencies=[Security(bearer_scheme)])
-async def reason(request: Request) -> dict[str, Any]:
+def _guard_reason(request: Request) -> Principal:
     enforce_rate_limit(rate_limiter, request, authenticated=bearer_token_is_valid(request))
-    principal = _authorize(request)
-    persistent_required = _persistence_required()
-    storage_ready = _storage_ready()
-    if persistent_required and not storage_ready:
-        raise HTTPException(
-            status_code=503,
-            detail="Reasoning endpoint disabled: persistent audit storage is required.",
-        )
-    payload = await _read_bounded_json(request)
-    result = verify_plan(payload)
+    return _authorize(request)
 
-    # Do not issue a decision if the existing audit history is already invalid.
+
+def _record_decision(result: Any, principal: Principal) -> tuple[Any, bool]:
+    """Append one plan decision to a verified chain; 503 rather than an unaudited answer."""
     try:
         if not ledger.verify_chain():
             raise HTTPException(status_code=503, detail="Audit integrity check failed; request denied.")
@@ -312,9 +308,27 @@ async def reason(request: Request) -> dict[str, Any]:
         raise
     except Exception:
         raise HTTPException(status_code=503, detail="Audit storage unavailable; request denied.")
-
     if not chain_valid:
         raise HTTPException(status_code=503, detail="Audit integrity check failed; request denied.")
+    return audit_entry, chain_valid
+
+
+@app.post("/reason", dependencies=[Security(bearer_scheme)])
+async def reason(request: Request) -> dict[str, Any]:
+    # Limiter, credential lookup and ledger I/O can block: keep them off the event loop.
+    principal = await run_in_threadpool(_guard_reason, request)
+    persistent_required = _persistence_required()
+    storage_ready = _storage_ready()
+    if persistent_required and not storage_ready:
+        raise HTTPException(
+            status_code=503,
+            detail="Reasoning endpoint disabled: persistent audit storage is required.",
+        )
+    payload = await _read_bounded_json(request)
+    result = verify_plan(payload)
+
+    # Do not issue a decision if the existing audit history is already invalid.
+    audit_entry, chain_valid = await run_in_threadpool(_record_decision, result, principal)
 
     return {
         "system": "RHNS AI",

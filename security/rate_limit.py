@@ -29,6 +29,7 @@ from typing import Callable, Optional, Tuple
 from fastapi import HTTPException, Request
 
 from .auth import _supplied_token
+from .pg_pool import ConnectionPool
 
 DEFAULT_LIMIT_PER_MINUTE = 60
 MAX_TRACKED_CLIENTS = 10_000
@@ -215,19 +216,19 @@ class PostgresRateLimiter:
     backend = "postgres"
     scope = "cluster"
 
-    def __init__(self, dsn: str, per_minute: int = DEFAULT_LIMIT_PER_MINUTE):
+    def __init__(self, dsn: str, per_minute: int = DEFAULT_LIMIT_PER_MINUTE, *,
+                 pool_size: int = 8):
         if not dsn or not dsn.startswith(("postgresql://", "postgres://")):
             raise ValueError("RHNS_RATE_LIMIT_DATABASE_URL must be a PostgreSQL URL")
         _validated_limit(per_minute)
-        self._dsn = dsn
         self.capacity = float(per_minute)
         self.refill_per_second = per_minute / 60.0
         self._calls = 0
         self._calls_lock = threading.Lock()
-
-    def _connect(self):
-        import psycopg  # optional driver; imported only when this backend is used
-        return psycopg.connect(self._dsn, connect_timeout=5)
+        # Pooled, bounded connections: a burst of requests (even unauthenticated
+        # ones, which are limited before authentication) neither pays a new
+        # connection each nor exhausts the server's connection slots.
+        self._pool = ConnectionPool(dsn, max_size=pool_size, max_idle=min(4, pool_size))
 
     def acquire(self, key: str, cost: int = 1) -> Tuple[bool, float]:
         if cost < 1:
@@ -239,47 +240,48 @@ class PostgresRateLimiter:
             self._calls += 1
             cleanup = self._calls % CLEANUP_EVERY == 0
         try:
-            with self._connect() as connection:
-                with connection.cursor() as cur:
+            with self._pool.transaction() as cur:
+                cur.execute(
+                    "INSERT INTO rhns_rate_limits (bucket_key, tokens, updated_at) "
+                    "VALUES (%s, %s, EXTRACT(EPOCH FROM clock_timestamp())) "
+                    "ON CONFLICT (bucket_key) DO NOTHING",
+                    (key, self.capacity),
+                )
+                cur.execute(
+                    "SELECT tokens, updated_at FROM rhns_rate_limits "
+                    "WHERE bucket_key = %s FOR UPDATE",
+                    (key,),
+                )
+                tokens, last = cur.fetchone()
+                cur.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8")
+                now = float(cur.fetchone()[0])
+                allowed, retry_after, left, stamp = _refill(
+                    float(tokens), float(last), now, self.capacity,
+                    self.refill_per_second, cost,
+                )
+                cur.execute(
+                    "UPDATE rhns_rate_limits SET tokens = %s, updated_at = %s "
+                    "WHERE bucket_key = %s",
+                    (left, stamp, key),
+                )
+                if cleanup:
                     cur.execute(
-                        "INSERT INTO rhns_rate_limits (bucket_key, tokens, updated_at) "
-                        "VALUES (%s, %s, EXTRACT(EPOCH FROM clock_timestamp())) "
-                        "ON CONFLICT (bucket_key) DO NOTHING",
-                        (key, self.capacity),
+                        "DELETE FROM rhns_rate_limits WHERE updated_at < %s",
+                        (now - 2 * self.capacity / self.refill_per_second,),
                     )
-                    cur.execute(
-                        "SELECT tokens, updated_at FROM rhns_rate_limits "
-                        "WHERE bucket_key = %s FOR UPDATE",
-                        (key,),
-                    )
-                    tokens, last = cur.fetchone()
-                    cur.execute("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8")
-                    now = float(cur.fetchone()[0])
-                    allowed, retry_after, left, stamp = _refill(
-                        float(tokens), float(last), now, self.capacity,
-                        self.refill_per_second, cost,
-                    )
-                    cur.execute(
-                        "UPDATE rhns_rate_limits SET tokens = %s, updated_at = %s "
-                        "WHERE bucket_key = %s",
-                        (left, stamp, key),
-                    )
-                    if cleanup:
-                        cur.execute(
-                            "DELETE FROM rhns_rate_limits WHERE updated_at < %s",
-                            (now - 2 * self.capacity / self.refill_per_second,),
-                        )
-        except Exception as exc:  # driver missing, network, permissions, schema
+        except Exception as exc:  # driver missing, network, permissions, schema, pool exhausted
             raise RateLimitBackendError("PostgreSQL rate-limit store unavailable") from exc
         return allowed, retry_after
 
     def reset(self) -> None:
         try:
-            with self._connect() as connection:
-                with connection.cursor() as cur:
-                    cur.execute("DELETE FROM rhns_rate_limits")
+            with self._pool.transaction() as cur:
+                cur.execute("DELETE FROM rhns_rate_limits")
         except Exception as exc:
             raise RateLimitBackendError("PostgreSQL rate-limit store unavailable") from exc
+
+    def close(self) -> None:
+        self._pool.close()
 
 
 def rate_limiter_from_env(variable: str = "RHNS_RATE_LIMIT_PER_MINUTE"):

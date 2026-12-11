@@ -28,8 +28,26 @@ CREATE TABLE IF NOT EXISTS rhns_approval_requests (
     consumer_key_id TEXT,
     revoked_at DOUBLE PRECISION,
     revoked_by_key_id TEXT,
-    revoke_reason TEXT
+    revoke_reason TEXT,
+    -- A grant exists exactly when the request was approved, and a grant always
+    -- has a status: no NULL state can hide an issued grant from revocation.
+    CONSTRAINT rhns_approval_grant_shape CHECK ((grant_id IS NULL) = (grant_status IS NULL)),
+    CONSTRAINT rhns_approval_grant_only_when_approved CHECK ((status = 'approved') = (grant_id IS NOT NULL))
 );
+
+-- Tables created by an earlier revision of this migration get the same constraints.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rhns_approval_grant_shape') THEN
+    ALTER TABLE rhns_approval_requests ADD CONSTRAINT rhns_approval_grant_shape
+      CHECK ((grant_id IS NULL) = (grant_status IS NULL));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'rhns_approval_grant_only_when_approved') THEN
+    ALTER TABLE rhns_approval_requests ADD CONSTRAINT rhns_approval_grant_only_when_approved
+      CHECK ((status = 'approved') = (grant_id IS NOT NULL));
+  END IF;
+END;
+$$;
 
 CREATE INDEX IF NOT EXISTS rhns_approval_requests_tenant_status
     ON rhns_approval_requests (tenant_id, status, created_at);
@@ -43,11 +61,13 @@ $$;
 
 -- Records only move forward: what was requested and decided is immutable, a
 -- grant can only go active -> consumed or active -> revoked, and the plan body
--- may only be cleared (retention) while its digest stays.
+-- may only be cleared (retention) while its digest stays. "IS NOT TRUE" (not
+-- "NOT"): a NULL anywhere in the condition blocks the update instead of
+-- letting it through by three-valued logic.
 CREATE OR REPLACE FUNCTION rhns_approval_forward_only()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF NOT (
+  IF (
     NEW.request_id IS NOT DISTINCT FROM OLD.request_id
     AND NEW.tenant_id IS NOT DISTINCT FROM OLD.tenant_id
     AND NEW.requester_key_id IS NOT DISTINCT FROM OLD.requester_key_id
@@ -59,7 +79,8 @@ BEGIN
     AND NEW.expires_at IS NOT DISTINCT FROM OLD.expires_at
     AND (NEW.plan_json IS NOT DISTINCT FROM OLD.plan_json OR NEW.plan_json IS NULL)
     AND (NEW.status IS NOT DISTINCT FROM OLD.status
-         OR (OLD.status = 'pending' AND NEW.status IN ('approved', 'rejected')))
+         OR (OLD.status IS NOT DISTINCT FROM 'pending'
+             AND NEW.status IN ('approved', 'rejected')))
     AND (OLD.decided_at IS NULL OR NEW.decided_at IS NOT DISTINCT FROM OLD.decided_at)
     AND (OLD.approver_key_id IS NULL OR NEW.approver_key_id IS NOT DISTINCT FROM OLD.approver_key_id)
     AND (OLD.decision_reason IS NULL OR NEW.decision_reason IS NOT DISTINCT FROM OLD.decision_reason)
@@ -68,14 +89,16 @@ BEGIN
     AND (OLD.grant_sha256 IS NULL OR NEW.grant_sha256 IS NOT DISTINCT FROM OLD.grant_sha256)
     AND (OLD.grant_expires_at IS NULL OR NEW.grant_expires_at IS NOT DISTINCT FROM OLD.grant_expires_at)
     AND (NEW.grant_status IS NOT DISTINCT FROM OLD.grant_status
-         OR (OLD.grant_status IS NULL AND NEW.grant_status = 'active' AND NEW.status = 'approved')
-         OR (OLD.grant_status = 'active' AND NEW.grant_status IN ('consumed', 'revoked')))
+         OR (OLD.grant_status IS NULL AND NEW.grant_status IS NOT DISTINCT FROM 'active'
+             AND NEW.status IS NOT DISTINCT FROM 'approved')
+         OR (OLD.grant_status IS NOT DISTINCT FROM 'active'
+             AND NEW.grant_status IS NOT NULL AND NEW.grant_status IN ('consumed', 'revoked')))
     AND (OLD.consumed_at IS NULL OR NEW.consumed_at IS NOT DISTINCT FROM OLD.consumed_at)
     AND (OLD.consumer_key_id IS NULL OR NEW.consumer_key_id IS NOT DISTINCT FROM OLD.consumer_key_id)
     AND (OLD.revoked_at IS NULL OR NEW.revoked_at IS NOT DISTINCT FROM OLD.revoked_at)
     AND (OLD.revoked_by_key_id IS NULL OR NEW.revoked_by_key_id IS NOT DISTINCT FROM OLD.revoked_by_key_id)
     AND (OLD.revoke_reason IS NULL OR NEW.revoke_reason IS NOT DISTINCT FROM OLD.revoke_reason)
-  ) THEN
+  ) IS NOT TRUE THEN
     RAISE EXCEPTION 'RHNS approval records only move forward';
   END IF;
   RETURN NEW;

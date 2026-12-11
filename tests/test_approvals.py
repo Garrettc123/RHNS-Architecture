@@ -1,4 +1,5 @@
 """Plan-bound approvals and single-use execution grants, end to end through the HTTP API."""
+import copy
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -316,9 +317,11 @@ def test_grant_issued_without_an_audit_entry_is_refused(cp):
 
 def test_audit_failure_changes_nothing(cp, monkeypatch):
     created = create(cp).json()
+    tampered = copy.deepcopy(main.ledger.entries)
+    tampered[0].payload["tenant_id"] = "tenant-b"  # edited without re-hashing
 
     class BrokenLedger:
-        entries = []
+        entries = tampered
 
         def verify_chain(self):
             return False

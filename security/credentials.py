@@ -72,6 +72,7 @@ LEGACY_SCOPES = frozenset({
 TENANT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 KEY_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 DIGEST_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+LEGACY_KEY_ID = "legacy"
 MAX_REGISTRY_BYTES = 256 * 1024
 MAX_KEYS = 1000
 
@@ -115,7 +116,7 @@ def token_digest(token: str) -> str:
 
 
 def validate_tenant_id(tenant_id: Any) -> str:
-    if not isinstance(tenant_id, str) or not TENANT_ID_PATTERN.match(tenant_id):
+    if not isinstance(tenant_id, str) or not TENANT_ID_PATTERN.fullmatch(tenant_id):
         raise CredentialConfigError(
             "tenant_id must be 1-128 characters of letters, digits, '_', '.', ':' or '-'"
         )
@@ -171,14 +172,16 @@ class CredentialRegistry:
                     + ", ".join(sorted(map(str, unknown)))
                 )
             key_id = entry.get("key_id")
-            if not isinstance(key_id, str) or not KEY_ID_PATTERN.match(key_id):
+            if not isinstance(key_id, str) or not KEY_ID_PATTERN.fullmatch(key_id):
                 raise CredentialConfigError(f"key at index {position} has an invalid key_id")
+            if key_id == LEGACY_KEY_ID:
+                raise CredentialConfigError(f"key_id '{LEGACY_KEY_ID}' is reserved for RHNS_API_TOKEN")
             if key_id in seen_ids:
                 raise CredentialConfigError(f"duplicate key_id: {key_id}")
             seen_ids.add(key_id)
             tenant_id = validate_tenant_id(entry.get("tenant_id"))
             digest = entry.get("token_sha256")
-            if not isinstance(digest, str) or not DIGEST_PATTERN.match(digest):
+            if not isinstance(digest, str) or not DIGEST_PATTERN.fullmatch(digest):
                 raise CredentialConfigError(
                     f"key {key_id}: token_sha256 must be 64 lowercase hex characters"
                 )
@@ -315,7 +318,7 @@ def authenticate_token(token: Optional[str], now: Optional[float] = None) -> Opt
         if matched:
             return principal
     if legacy is not None and hmac.compare_digest(token.encode("utf-8"), legacy.encode("utf-8")):
-        return Principal("legacy", legacy_tenant_id(), LEGACY_SCOPES, "legacy")
+        return Principal(LEGACY_KEY_ID, legacy_tenant_id(), LEGACY_SCOPES, "legacy")
     return None
 
 

@@ -27,7 +27,7 @@ _TENANT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 def adapter_tenant_id() -> str:
     """The one tenant this adapter's single-tenant ledger serves (RHNS_ADAPTER_TENANT_ID)."""
     tenant = os.getenv("RHNS_ADAPTER_TENANT_ID", "").strip() or "default"
-    if not _TENANT.match(tenant):
+    if not _TENANT.fullmatch(tenant):
         raise HTTPException(status_code=503, detail="RHNS_ADAPTER_TENANT_ID is invalid.")
     return tenant
 
@@ -70,7 +70,7 @@ def build_governance_router(
 
         decision, violations = evaluate_proposal(canonical, policy)
         try:
-            return ledger.append(canonical, decision, violations)
+            return ledger.append(canonical, decision, violations, submitted_by=principal.key_id)
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -104,6 +104,11 @@ def build_governance_router(
         except KeyError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
                 detail=str(exc),
             ) from exc
         except ValueError as exc:

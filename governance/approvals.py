@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     consumer_key_id TEXT,
     revoked_at REAL,
     revoked_by_key_id TEXT,
-    revoke_reason TEXT
+    revoke_reason TEXT,
+    CONSTRAINT rhns_approval_grant_shape CHECK ((grant_id IS NULL) = (grant_status IS NULL)),
+    CONSTRAINT rhns_approval_grant_only_when_approved CHECK ((status = 'approved') = (grant_id IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS rhns_approval_requests_tenant_status
     ON {TABLE} (tenant_id, status, created_at);
@@ -67,15 +69,17 @@ CREATE TRIGGER IF NOT EXISTS rhns_approval_no_delete BEFORE DELETE ON {TABLE}
 BEGIN
     SELECT RAISE(ABORT, 'approval records are append-only');
 END;
+-- "IS NOT 1" (not "NOT"): a NULL anywhere in the condition must block the
+-- update, never let it through by three-valued logic.
 CREATE TRIGGER IF NOT EXISTS rhns_approval_forward_only BEFORE UPDATE ON {TABLE}
-WHEN NOT (
+WHEN (
     NEW.request_id IS OLD.request_id AND NEW.tenant_id IS OLD.tenant_id
     AND NEW.requester_key_id IS OLD.requester_key_id AND NEW.plan_digest IS OLD.plan_digest
     AND NEW.gated_actions_json IS OLD.gated_actions_json AND NEW.actions_json IS OLD.actions_json
     AND NEW.note IS OLD.note AND NEW.created_at IS OLD.created_at AND NEW.expires_at IS OLD.expires_at
     AND (NEW.plan_json IS OLD.plan_json OR NEW.plan_json IS NULL)
     AND (NEW.status IS OLD.status
-         OR (OLD.status = 'pending' AND NEW.status IN ('approved', 'rejected')))
+         OR (OLD.status IS 'pending' AND (NEW.status IS 'approved' OR NEW.status IS 'rejected')))
     AND (OLD.decided_at IS NULL OR NEW.decided_at IS OLD.decided_at)
     AND (OLD.approver_key_id IS NULL OR NEW.approver_key_id IS OLD.approver_key_id)
     AND (OLD.decision_reason IS NULL OR NEW.decision_reason IS OLD.decision_reason)
@@ -84,14 +88,15 @@ WHEN NOT (
     AND (OLD.grant_sha256 IS NULL OR NEW.grant_sha256 IS OLD.grant_sha256)
     AND (OLD.grant_expires_at IS NULL OR NEW.grant_expires_at IS OLD.grant_expires_at)
     AND (NEW.grant_status IS OLD.grant_status
-         OR (OLD.grant_status IS NULL AND NEW.grant_status = 'active' AND NEW.status = 'approved')
-         OR (OLD.grant_status = 'active' AND NEW.grant_status IN ('consumed', 'revoked')))
+         OR (OLD.grant_status IS NULL AND NEW.grant_status IS 'active' AND NEW.status IS 'approved')
+         OR (OLD.grant_status IS 'active'
+             AND (NEW.grant_status IS 'consumed' OR NEW.grant_status IS 'revoked')))
     AND (OLD.consumed_at IS NULL OR NEW.consumed_at IS OLD.consumed_at)
     AND (OLD.consumer_key_id IS NULL OR NEW.consumer_key_id IS OLD.consumer_key_id)
     AND (OLD.revoked_at IS NULL OR NEW.revoked_at IS OLD.revoked_at)
     AND (OLD.revoked_by_key_id IS NULL OR NEW.revoked_by_key_id IS OLD.revoked_by_key_id)
     AND (OLD.revoke_reason IS NULL OR NEW.revoke_reason IS OLD.revoke_reason)
-)
+) IS NOT 1
 BEGIN
     SELECT RAISE(ABORT, 'approval records only move forward');
 END;
@@ -244,12 +249,14 @@ class PostgresApprovalStore(_SQLApprovalStore):
     backend = "postgres"
     durable = True
 
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, pool_size: int = 8):
         if not dsn or not dsn.startswith(("postgresql://", "postgres://")):
             raise ValueError("RHNS_APPROVALS_DATABASE_URL must be a PostgreSQL URL")
-        self._dsn = dsn
+        from security.pg_pool import ConnectionPool
+
+        self._pool = ConnectionPool(dsn, max_size=pool_size, max_idle=min(4, pool_size))
         try:
-            with self._connect() as connection, connection.cursor() as cur:
+            with self._pool.transaction() as cur:
                 cur.execute(f"SELECT request_id FROM {TABLE} LIMIT 0")
                 cur.execute(
                     "SELECT COUNT(*) FROM pg_trigger WHERE tgrelid = %s::regclass "
@@ -257,8 +264,14 @@ class PostgresApprovalStore(_SQLApprovalStore):
                     "'rhns_approval_no_truncate') AND NOT tgisinternal",
                     (TABLE,),
                 )
-                if cur.fetchone()[0] != 3:
-                    raise ApprovalStoreError("approval forward-only triggers are not installed")
+                triggers = cur.fetchone()[0]
+                cur.execute(
+                    "SELECT COUNT(*) FROM pg_constraint WHERE conrelid = %s::regclass AND conname IN "
+                    "('rhns_approval_grant_shape', 'rhns_approval_grant_only_when_approved')",
+                    (TABLE,),
+                )
+                if triggers != 3 or cur.fetchone()[0] != 2:
+                    raise ApprovalStoreError("approval forward-only protection is not installed")
         except ApprovalStoreError:
             raise
         except Exception as exc:
@@ -266,25 +279,20 @@ class PostgresApprovalStore(_SQLApprovalStore):
                 "approval schema unavailable; apply infra/postgres_control_plane_schema.sql"
             ) from exc
 
-    def _connect(self):
-        import psycopg  # optional driver, imported only for this backend
-        return psycopg.connect(self._dsn, connect_timeout=5)
-
     def _run(self, sql: str, params: tuple, fetch: Optional[str] = None):
         try:
-            import psycopg
-        except ImportError as exc:
-            raise ApprovalStoreError("psycopg is not installed") from exc
-        try:
-            with self._connect() as connection, connection.cursor() as cur:
+            with self._pool.transaction() as cur:
                 cur.execute(sql.replace("?", "%s"), params)
                 if fetch == "one":
                     return cur.fetchone()
                 if fetch == "all":
                     return cur.fetchall()
                 return cur.rowcount
-        except psycopg.Error as exc:
+        except Exception as exc:  # driver, network, constraint or trigger, pool exhausted
             raise ApprovalStoreError("PostgreSQL approval store unavailable") from exc
+
+    def close(self) -> None:
+        self._pool.close()
 
 
 def approval_store_config() -> dict[str, Any]:

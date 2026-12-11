@@ -39,7 +39,7 @@ _CLAIM_FIELDS = frozenset({"iss", "ledger", "size", "root", "tip", "iat"})
 
 def ledger_id() -> str:
     value = os.getenv("RHNS_LEDGER_ID", "").strip() or DEFAULT_LEDGER_ID
-    if not LEDGER_ID_PATTERN.match(value):
+    if not LEDGER_ID_PATTERN.fullmatch(value):
         raise ValueError("RHNS_LEDGER_ID must be 1-128 letters, digits, '_', '.', ':' or '-'")
     return value
 
@@ -67,7 +67,7 @@ def validate_claims(claims: Any) -> dict[str, Any]:
     if type(claims["iat"]) is not int:
         raise SignatureInvalid("malformed_checkpoint", "iat must be an integer")
     for field in ("root", "tip"):
-        if not isinstance(claims[field], str) or not _HEX64.match(claims[field]):
+        if not isinstance(claims[field], str) or not _HEX64.fullmatch(claims[field]):
             raise SignatureInvalid("malformed_checkpoint", f"{field} must be 64 lowercase hex")
     if not isinstance(claims["iss"], str) or not isinstance(claims["ledger"], str):
         raise SignatureInvalid("malformed_checkpoint", "iss and ledger must be strings")

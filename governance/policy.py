@@ -91,7 +91,7 @@ def assess_for_approval(plan: Any) -> ApprovalAssessment:
     )
     try:
         digest = plan_digest(plan)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         digest = ""
         blocking.append(Violation("PLAN-001", "error", "Plan must be finite JSON.",
                                   "Submit a JSON object without non-finite numbers."))

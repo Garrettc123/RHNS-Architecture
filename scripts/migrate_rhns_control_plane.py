@@ -23,6 +23,7 @@ ROLE = "rhns_audit_runtime"
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "infra" / "postgres_control_plane_schema.sql"
 LOCK_KEY = 628183024
 EXPECTED_TRIGGERS = ("rhns_approval_forward_only", "rhns_approval_no_delete", "rhns_approval_no_truncate")
+EXPECTED_CONSTRAINTS = ("rhns_approval_grant_shape", "rhns_approval_grant_only_when_approved")
 
 
 def validated_environment(env: dict[str, str]) -> str:
@@ -67,6 +68,13 @@ def migrate(admin_url: str, *, attempts: int = 12, role: str = ROLE) -> None:
                 )
                 if cur.fetchone()[0] != len(EXPECTED_TRIGGERS):
                     raise RuntimeError("Approval forward-only protection missing")
+                cur.execute(
+                    "SELECT COUNT(*) FROM pg_constraint WHERE conrelid = "
+                    "'public.rhns_approval_requests'::regclass AND conname = ANY(%s)",
+                    (list(EXPECTED_CONSTRAINTS),),
+                )
+                if cur.fetchone()[0] != len(EXPECTED_CONSTRAINTS):
+                    raise RuntimeError("Approval grant-shape constraints missing")
                 cur.execute(
                     "SELECT has_table_privilege(%s, 'public.rhns_approval_requests', 'DELETE'), "
                     "has_table_privilege(%s, 'public.rhns_approval_requests', 'TRUNCATE')",
