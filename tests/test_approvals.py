@@ -369,10 +369,10 @@ def test_durable_store_required_in_production_mode(cp, monkeypatch):
 
 
 def test_bodies_are_strict_bounded_and_never_echoed(cp):
-    secret = "do-not-echo-555-0100"
-    response = cp.client.post("/approvals", json={"plan": SMS_PLAN, "ttl_seconds": "3600", "x": secret},
+    canary = "do-not-echo-555-0100"
+    response = cp.client.post("/approvals", json={"plan": SMS_PLAN, "ttl_seconds": "3600", "x": canary},
                               headers=auth("agent"))
-    assert response.status_code == 422 and secret not in response.text
+    assert response.status_code == 422 and canary not in response.text
     assert {tuple(item["loc"]) for item in response.json()["detail"]} == {("ttl_seconds",), ("x",)}
     big = {"plan": {"goal": "g" * 70_000, "actions": []}}
     assert cp.client.post("/approvals", json=big, headers=auth("agent")).status_code == 413

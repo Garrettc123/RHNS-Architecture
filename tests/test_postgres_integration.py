@@ -29,7 +29,8 @@ from security.credentials import token_digest  # noqa: E402
 from security.rate_limit import PostgresRateLimiter  # noqa: E402
 from security.signing import b64url_encode, generate_seed  # noqa: E402
 
-RUNTIME_PASSWORD = "rhns_runtime_" + "k" * 40
+# Generated per run for the disposable test database; never a real credential.
+RUNTIME_PASSWORD = secrets.token_hex(24)
 T = {name: f"pg-{name}-token-" + "z" * 40 for name in ("agent", "ops", "exec")}
 PLAN = {"goal": "Text a missed-call lead", "actions": [
     {"action_id": "send", "operation": "send_sms", "target": "lead:9", "requires_human_approval": True}]}

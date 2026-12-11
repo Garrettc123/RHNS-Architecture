@@ -219,7 +219,7 @@ def test_anchor_fetcher_refuses_redirects():
     for server in (target, origin):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        fetch = rhns_control._http_fetcher(f"http://127.0.0.1:{origin.server_port}", "rhns_SECRET")
+        fetch = rhns_control._http_fetcher(f"http://127.0.0.1:{origin.server_port}", "test-bearer-value")
         with pytest.raises(urllib.error.HTTPError):
             fetch("/audit/checkpoint")
         assert received == []
