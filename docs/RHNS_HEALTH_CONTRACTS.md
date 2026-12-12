@@ -34,3 +34,9 @@ logs, chat or CI artifacts. **Do not point this script at untrusted endpoints.**
 Integration release additionally needs a signed approval-dispatch contract,
 durable receipt reconciliation, tenant-scoped identity, and controlled
 negative-path tests between services.
+
+As of v1.3.0, RHNS-Architecture provides the signed approval-dispatch
+contract and tenant-scoped identity on its side (`docs/CONTROL_PLANE.md`,
+section 3). An executor that redeems grants (for example rhns-agent-core's
+governed worker) and cross-service receipt reconciliation are still to be
+built and tested.

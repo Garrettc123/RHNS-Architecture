@@ -1,8 +1,12 @@
 # RHNS Architecture
 
-## Current implementation boundary (2026-12-08)
+## Current implementation boundary (2026-12-10, v1.3.0)
 
-This repository contains an architecture publication and a **prototype**, not a verified autonomous production operating system. The diagnostic API performs local, bounded predicate extraction. It rejects predicates that conflict with each other through a fail-closed symbolic consistency gate, then ranks the rest with LATS. It **does not** validate factual truth, train a neural model, invoke tools, send messages, change production data, or observe business rewards. `consistency_checked` means "no internal conflict under the gate's rules", not "true". The `reward` field is `0.0` because no external reward is observed.
+This repository contains an architecture publication and a **prototype**, not a verified autonomous production operating system.
+
+**v1.3.0 control plane** ([docs/CONTROL_PLANE.md](docs/CONTROL_PLANE.md)): every caller now resolves to a tenant through a scoped credential. A person can approve a specific plan that policy alone may not (send an SMS or email, publish, write externally). That approval yields a signed, single-use, 15-minute grant bound to the exact plan, which an executor redeems once. Money movement, deletion, deployment and arbitrary execution stay blocked whatever anyone approves. The audit ledger now issues signed Merkle checkpoints, per-tenant receipts and consistency proofs that verify offline. Rate limits can be shared across replicas through PostgreSQL. RHNS still never executes an action, and nothing here is live until it is deployed and configured.
+
+The diagnostic API performs local, bounded predicate extraction. It rejects predicates that conflict with each other through a fail-closed symbolic consistency gate, then ranks the rest with LATS. It **does not** validate factual truth, train a neural model, invoke tools, send messages, change production data, or observe business rewards. `consistency_checked` means "no internal conflict under the gate's rules", not "true". The `reward` field is `0.0` because no external reward is observed.
 
 The experimental neural agent uses a pretrained encoder when **pre-provisioned locally**, plus untrained HRM and decoding heads. Its scores must not authorize business actions or be advertised as calibrated confidence. Episodic memory is durable and tenant-scoped only when `RHNS_MEMORY_DB_PATH` is set. Working memory and the knowledge graph are in-process.
 
@@ -19,7 +23,7 @@ RHNS_AUDIT_DB_PATH=./data/audit.db uvicorn main:app --host 127.0.0.1 --port 8090
 uvicorn api.main:app --host 127.0.0.1 --port 8091
 ```
 
-Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60). The limit is per process. See `.env.example` for every setting.
+Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60): per process by default, or shared through `RHNS_RATE_LIMIT_BACKEND=sqlite|postgres`. For tenant-bound keys instead of the shared token, see `python -m tools.rhns_control new-credential --help`. See `.env.example` for every setting.
 
 ### Evaluation harness
 
@@ -43,7 +47,7 @@ For containerized diagnostics: `docker compose -f infra/docker-compose.yml up --
 
 - Require successful GitHub Actions lint, API smoke, full Python 3.11/3.12 tests, and a reviewed PR.
 - Provision neural weights and run measured evaluations before treating neural results as valid decisions.
-- Implement per-tenant API credentials, approval binding, externally anchored receipts, external integrations, and service monitoring separately.
+- Per-tenant credentials, plan-bound approvals and signed checkpoints exist (v1.3.0). Still to do: schedule checkpoint anchoring to an independent destination, build an executor that redeems grants, and add service monitoring.
 - Deploy only with explicit approval after provider credentials and deployment provenance are verified. The repository's release workflow is a **preflight only**, not an actual deployment.
 - Fleet-wide automatic credential propagation has been retired; manage provider secrets in individually authorized GitHub environments.
 

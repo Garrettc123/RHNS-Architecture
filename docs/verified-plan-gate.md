@@ -117,3 +117,13 @@ The API requires `RHNS_API_TOKEN` to contain at least 32 UTF-8 bytes. Generate a
 
 
 Persistent audit is required by default for both `/reason` and a healthy `/health` response. Configure `RHNS_AUDIT_DB_PATH` to a persistent SQLite file. The in-memory fallback is for isolated development only. Setting `RHNS_REQUIRE_PERSISTENT_AUDIT=false` explicitly relaxes this requirement and must not be used in production.
+
+
+## Human approval path (v1.3.0)
+
+`POST /reason` still rejects actions that need a person (POLICY-002 for
+`send_sms`, `send_email`, `publish` and `write_external`, POLICY-004 and
+POLICY-005). Those plans can instead go to `POST /approvals`: a separate
+credential reviews the exact plan and may issue a signed, single-use grant that
+an executor redeems once. Money movement, deletion, deployment and `execute`
+remain blocked on both paths. See `docs/CONTROL_PLANE.md`.
