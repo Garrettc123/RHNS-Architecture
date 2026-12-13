@@ -14,22 +14,14 @@ class WorkingMemorySlot:
 class WorkingMemory:
     def __init__(self, capacity: int = 16):
         self.capacity = capacity
-        self.slots: deque = deque()
+        self.slots: deque = deque(maxlen=capacity)
 
     def push(self, content: Any, relevance: float = 1.0, source: str = "input") -> List[WorkingMemorySlot]:
-        """Add a slot and return any slots displaced by overflow (oldest first).
-
-        Callers must archive the returned slots; they are no longer held here.
-        """
-        slot = WorkingMemorySlot(
-            content=content,
-            timestamp=time.time(),
-            relevance=relevance,
-            source=source
-        )
-        if self.capacity <= 0:
+        """Return displaced slots. Callers own any returned unarchived data."""
+        slot = WorkingMemorySlot(content, time.time(), relevance, source)
+        if self.capacity == 0:
             return [slot]
-        displaced: List[WorkingMemorySlot] = []
+        displaced = []
         while len(self.slots) >= self.capacity:
             displaced.append(self.slots.popleft())
         self.slots.append(slot)
@@ -40,5 +32,8 @@ class WorkingMemory:
 
     def flush_cold(self, threshold: float = 0.3) -> List[WorkingMemorySlot]:
         cold = [s for s in self.slots if s.relevance < threshold]
-        self.slots = deque(s for s in self.slots if s.relevance >= threshold)
+        self.slots = deque(
+            [s for s in self.slots if s.relevance >= threshold],
+            maxlen=self.capacity
+        )
         return cold

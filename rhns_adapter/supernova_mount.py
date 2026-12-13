@@ -1,8 +1,17 @@
 from __future__ import annotations
 
 import os
+import re
 
-from fastapi import APIRouter, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
+
+from security.auth import require_scope
+from security.credentials import (
+    SCOPE_APPROVAL_DECIDE,
+    SCOPE_AUDIT_READ,
+    SCOPE_PLAN_VERIFY,
+    Principal,
+)
 
 from .compute_governance import ComputeGovernor, ComputePolicy, build_compute_governance_router
 from .gate import GatePolicy, evaluate_proposal
@@ -12,6 +21,28 @@ from .schemas import ApprovalRequest, GovernanceReceipt, IngressProposalRequest
 
 FORBIDDEN_PORT = 8000
 DEFAULT_SUPERNOVA_PORT = 8090
+_TENANT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def adapter_tenant_id() -> str:
+    """The one tenant this adapter's single-tenant ledger serves (RHNS_ADAPTER_TENANT_ID)."""
+    tenant = os.getenv("RHNS_ADAPTER_TENANT_ID", "").strip() or "default"
+    if not _TENANT.fullmatch(tenant):
+        raise HTTPException(status_code=503, detail="RHNS_ADAPTER_TENANT_ID is invalid.")
+    return tenant
+
+
+def _principal(scope: str):
+    """Authenticate with the shared credential registry; one ledger serves one tenant."""
+
+    def dependency(request: Request) -> Principal:
+        principal = require_scope(request, scope)
+        if principal.tenant_id != adapter_tenant_id():
+            raise HTTPException(status_code=403,
+                                detail="Credential belongs to a different tenant than this ledger.")
+        return principal
+
+    return dependency
 
 
 def build_governance_router(
@@ -25,7 +56,10 @@ def build_governance_router(
         response_model=GovernanceReceipt,
         status_code=status.HTTP_200_OK,
     )
-    def evaluate_endpoint(req: IngressProposalRequest) -> GovernanceReceipt:
+    def evaluate_endpoint(
+        req: IngressProposalRequest,
+        principal: Principal = Depends(_principal(SCOPE_PLAN_VERIFY)),
+    ) -> GovernanceReceipt:
         try:
             canonical = normalize_proposal(req)
         except Exception as exc:
@@ -36,7 +70,7 @@ def build_governance_router(
 
         decision, violations = evaluate_proposal(canonical, policy)
         try:
-            return ledger.append(canonical, decision, violations)
+            return ledger.append(canonical, decision, violations, submitted_by=principal.key_id)
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -51,7 +85,14 @@ def build_governance_router(
     def approve_endpoint(
         proposal_id: str,
         approval: ApprovalRequest,
+        principal: Principal = Depends(_principal(SCOPE_APPROVAL_DECIDE)),
     ) -> GovernanceReceipt:
+        # The reviewer is the authenticated credential, never a self-asserted name.
+        if approval.reviewer_id != principal.key_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="reviewer_id must equal the authenticated credential's key_id.",
+            )
         try:
             return ledger.record_approval_override(
                 proposal_id=proposal_id,
@@ -63,6 +104,11 @@ def build_governance_router(
         except KeyError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
                 detail=str(exc),
             ) from exc
         except ValueError as exc:
@@ -77,7 +123,9 @@ def build_governance_router(
             ) from exc
 
     @router.get("/ledger/verify")
-    def verify_endpoint() -> dict[str, object]:
+    def verify_endpoint(
+        principal: Principal = Depends(_principal(SCOPE_AUDIT_READ)),
+    ) -> dict[str, object]:
         result = ledger.verify_chain()
         if not result["valid"]:
             raise HTTPException(

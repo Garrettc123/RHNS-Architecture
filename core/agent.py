@@ -35,13 +35,14 @@ class RHNSAgent:
         hrm_input: int = 384,
         hrm_T: int = 4,
         lats_budget: int = 20,
-        vocab_size: int = 32000
+        vocab_size: int = 32000,
+        tenant_id: str = "default",
     ):
         self.encoder = PerceptionEncoder()
         self.parser = NeuralSymbolicParser()
         self.verifier = SymbolicVerifier()
         self.kg = KnowledgeGraph()
-        self.memory = MemoryController()
+        self.memory = MemoryController(tenant_id=tenant_id)
         self.hrm = HRMReasoner(hidden_dim=hrm_hidden, input_dim=hrm_input, T=hrm_T)
         self.decoder = GenerationDecoder(hidden_dim=hrm_hidden, vocab_size=vocab_size)
         self.meta = MetacognitiveExecutive(self.verifier)

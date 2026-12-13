@@ -99,6 +99,9 @@ class GovernanceLedger:
             raise ValueError(
                 f"Proposal {proposal_id} is in state '{prior['decision']}', not ESCALATE_HUMAN"
             )
+        submitted_by = json.loads(prior["canonical_payload_json"]).get("submitted_by")
+        if submitted_by is not None and submitted_by == reviewer_id:
+            raise PermissionError("The credential that submitted a proposal cannot approve it")
 
         override_payload = {
             "record_type": LedgerRecordType.APPROVAL_OVERRIDE.value,
@@ -122,6 +125,15 @@ class GovernanceLedger:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            # One human resolution per escalation: checked inside the write
+            # transaction so two concurrent overrides cannot both land.
+            resolved = conn.execute(
+                "SELECT 1 FROM governance_ledger WHERE record_type = ? "
+                "AND proposal_id = ? AND seq > ? LIMIT 1;",
+                (LedgerRecordType.APPROVAL_OVERRIDE.value, proposal_id, int(prior["seq"])),
+            ).fetchone()
+            if resolved is not None:
+                raise ValueError(f"Proposal {proposal_id} has already been resolved by a reviewer")
             row = conn.execute(
                 "SELECT seq, entry_hash FROM governance_ledger ORDER BY seq DESC LIMIT 1;"
             ).fetchone()
@@ -183,7 +195,8 @@ class GovernanceLedger:
         finally:
             conn.close()
 
-    def append(self, canonical: dict[str, Any], decision: GateDecision, violations: list[str]) -> GovernanceReceipt:
+    def append(self, canonical: dict[str, Any], decision: GateDecision, violations: list[str],
+               submitted_by: str | None = None) -> GovernanceReceipt:
         # Minimal append for PROPOSAL_DECISION so the approval path can be exercised.
         proposal_id = canonical.get("id") or canonical.get("proposal_id") or "unknown"
         trace_id = canonical.get("trace_id", "trace")
@@ -199,6 +212,8 @@ class GovernanceLedger:
             "provider": provider,
             "model": model,
         }
+        if submitted_by is not None:
+            payload["submitted_by"] = submitted_by
         canonical_bytes = canonical_json_bytes(payload)
         canonical_hash = sha256_hex(canonical_bytes)
         recorded_at = datetime.now(timezone.utc).isoformat()

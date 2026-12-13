@@ -1,18 +1,37 @@
 # RHNS Architecture
 
-## Current implementation boundary (2026-11-21)
+## Current implementation boundary (2026-12-10, v1.3.0)
 
-This repository contains an architecture publication and a **prototype**, not a verified autonomous production operating system. The public API performs local, bounded predicate extraction and LATS ranking; it **does not** validate factual truth, train a neural model, invoke tools, send messages, change production data, or observe business rewards. The `reward` field is `0.0` because no external reward is observed.
+This repository contains an architecture publication and a **prototype**, not a verified autonomous production operating system.
 
-The experimental neural agent uses a pretrained encoder when **pre-provisioned locally**, plus untrained HRM and decoding heads. Its scores must not authorize business actions or be advertised as calibrated confidence. Its audit chain and memory are in-process and not durable.
+**v1.3.0 control plane** ([docs/CONTROL_PLANE.md](docs/CONTROL_PLANE.md)): every caller now resolves to a tenant through a scoped credential. A person can approve a specific plan that policy alone may not (send an SMS or email, publish, write externally). That approval yields a signed, single-use, 15-minute grant bound to the exact plan, which an executor redeems once. Money movement, deletion, deployment and arbitrary execution stay blocked whatever anyone approves. The audit ledger now issues signed Merkle checkpoints, per-tenant receipts and consistency proofs that verify offline. Rate limits can be shared across replicas through PostgreSQL. RHNS still never executes an action, and nothing here is live until it is deployed and configured.
+
+The diagnostic API performs local, bounded predicate extraction. It rejects predicates that conflict with each other through a fail-closed symbolic consistency gate, then ranks the rest with LATS. It **does not** validate factual truth, train a neural model, invoke tools, send messages, change production data, or observe business rewards. `consistency_checked` means "no internal conflict under the gate's rules", not "true". The `reward` field is `0.0` because no external reward is observed.
+
+The experimental neural agent uses a pretrained encoder when **pre-provisioned locally**, plus untrained HRM and decoding heads. Its scores must not authorize business actions or be advertised as calibrated confidence. Episodic memory is durable and tenant-scoped only when `RHNS_MEMORY_DB_PATH` is set. Working memory and the knowledge graph are in-process.
 
 ### Local API (CPU only, no model download)
 
 ```bash
 python -m pip install -r requirements.txt
-uvicorn main:app --host 127.0.0.1 --port 8090
-# POST /run with JSON: {"goal":"fire causes smoke"}
+export RHNS_API_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+
+# Plan-verification API (POST /reason, bearer token required, durable audit by default)
+RHNS_AUDIT_DB_PATH=./data/audit.db uvicorn main:app --host 127.0.0.1 --port 8090
+
+# Diagnostic API (POST /run with {"goal":"fire causes smoke"}, bearer token required)
+uvicorn api.main:app --host 127.0.0.1 --port 8091
 ```
+
+Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60): per process by default, or shared through `RHNS_RATE_LIMIT_BACKEND=sqlite|postgres`. For tenant-bound keys instead of the shared token, see `python -m tools.rhns_control new-credential --help`. See `.env.example` for every setting.
+
+### Evaluation harness
+
+```bash
+python -m evaluation.harness evaluation/cases/smoke.jsonl
+```
+
+This compares the gated LATS path with a single-pass baseline. The bundled fixture is a harness self-test, not a benchmark. See [evaluation/README.md](evaluation/README.md).
 
 ### Tests and optional modules
 
@@ -22,13 +41,13 @@ python -m pytest tests/ -q
 # Optional, separate provider packages: requirements-integrations.txt
 ```
 
-For containerized diagnostics: `docker compose -f infra/docker-compose.yml up --build`. It binds `127.0.0.1:8090`, runs as a non-root user, and requires no external API keys. Use an authenticated, rate-limited gateway before exposing endpoints publicly.
+For containerized diagnostics: `docker compose -f infra/docker-compose.yml up --build`. It binds `127.0.0.1:8090`, runs as a non-root user, and requires no external API keys. The built-in token auth and per-process rate limit are not a substitute for a gateway with TLS, cluster-wide limits and monitoring before you expose endpoints publicly.
 
 ### Release gates
 
 - Require successful GitHub Actions lint, API smoke, full Python 3.11/3.12 tests, and a reviewed PR.
 - Provision neural weights and run measured evaluations before treating neural results as valid decisions.
-- Implement tenant isolation, approval binding, persistent tamper-evident receipts, external integrations, and service monitoring separately.
+- Per-tenant credentials, plan-bound approvals and signed checkpoints exist (v1.3.0). Still to do: schedule checkpoint anchoring to an independent destination, build an executor that redeems grants, and add service monitoring.
 - Deploy only with explicit approval after provider credentials and deployment provenance are verified. The repository's release workflow is a **preflight only**, not an actual deployment.
 - Fleet-wide automatic credential propagation has been retired; manage provider secrets in individually authorized GitHub environments.
 
