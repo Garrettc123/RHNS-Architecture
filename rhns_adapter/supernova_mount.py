@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import os
 
-from fastapi import APIRouter, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
+
+from security.auth import require_principal
 
 from .compute_governance import ComputeGovernor, ComputePolicy, build_compute_governance_router
 from .gate import GatePolicy, evaluate_proposal
 from .ledger import GovernanceLedger
 from .normalizer import normalize_proposal
+from .reviewer_auth import authenticate_reviewer, signature_is_valid
 from .schemas import ApprovalRequest, GovernanceReceipt, IngressProposalRequest
 
 FORBIDDEN_PORT = 8000
@@ -18,12 +21,20 @@ def build_governance_router(
     ledger: GovernanceLedger,
     policy: GatePolicy,
 ) -> APIRouter:
+    """Governance routes. Every route is authenticated.
+
+    ``/evaluate`` and ``/ledger/verify`` take an RHNS API token (see
+    ``security.auth``). ``/approve`` takes a reviewer credential plus an HMAC
+    signature over the decision (see ``rhns_adapter.reviewer_auth``).
+    """
     router = APIRouter(prefix="/v1/governance", tags=["rhns-governance"])
+    api_auth = [Depends(require_principal)]
 
     @router.post(
         "/evaluate",
         response_model=GovernanceReceipt,
         status_code=status.HTTP_200_OK,
+        dependencies=api_auth,
     )
     def evaluate_endpoint(req: IngressProposalRequest) -> GovernanceReceipt:
         try:
@@ -51,14 +62,41 @@ def build_governance_router(
     def approve_endpoint(
         proposal_id: str,
         approval: ApprovalRequest,
+        request: Request,
     ) -> GovernanceReceipt:
+        reviewer_id, secret = authenticate_reviewer(request)
+        if approval.reviewer_id != reviewer_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="reviewer_id does not match the authenticated reviewer.",
+            )
+        prior = ledger.get_latest_proposal_record(proposal_id)
+        if prior is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail=f"Unknown proposal_id: {proposal_id}")
+        target_entry_hash = str(prior["entry_hash"])
+        if not approval.signature_hex or not signature_is_valid(
+            secret,
+            approval.signature_hex,
+            proposal_id=proposal_id,
+            target_entry_hash=target_entry_hash,
+            reviewer_id=reviewer_id,
+            verdict=approval.verdict.value,
+            justification=approval.justification,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing or invalid approval signature for this ledger entry.",
+            )
         try:
             return ledger.record_approval_override(
                 proposal_id=proposal_id,
-                reviewer_id=approval.reviewer_id,
+                reviewer_id=reviewer_id,
                 verdict=approval.verdict.value,
                 justification=approval.justification,
-                signature_hex=approval.signature_hex,
+                signature_hex=approval.signature_hex.strip().lower(),
+                expected_target_entry_hash=target_entry_hash,
+                reviewer_authenticated=True,
             )
         except KeyError as exc:
             raise HTTPException(
@@ -76,7 +114,7 @@ def build_governance_router(
                 detail=f"Approval ledger write failed: {exc}",
             ) from exc
 
-    @router.get("/ledger/verify")
+    @router.get("/ledger/verify", dependencies=api_auth)
     def verify_endpoint() -> dict[str, object]:
         result = ledger.verify_chain()
         if not result["valid"]:

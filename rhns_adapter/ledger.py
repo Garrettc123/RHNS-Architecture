@@ -90,30 +90,14 @@ class GovernanceLedger:
         verdict: str,
         justification: str,
         signature_hex: str,
+        expected_target_entry_hash: str | None = None,
+        reviewer_authenticated: bool = False,
     ) -> GovernanceReceipt:
-        prior = self.get_latest_proposal_record(proposal_id)
-        if prior is None:
-            raise KeyError(f"Unknown proposal_id: {proposal_id}")
+        """Append the reviewer's verdict on an ESCALATE_HUMAN proposal.
 
-        if str(prior["decision"]) != GateDecision.ESCALATE_HUMAN.value:
-            raise ValueError(
-                f"Proposal {proposal_id} is in state '{prior['decision']}', not ESCALATE_HUMAN"
-            )
-
-        override_payload = {
-            "record_type": LedgerRecordType.APPROVAL_OVERRIDE.value,
-            "target_proposal_id": proposal_id,
-            "target_entry_hash": str(prior["entry_hash"]),
-            "reviewer_id": reviewer_id,
-            "verdict": verdict,
-            "justification": justification,
-            "signature_hex": signature_hex,
-            "trace_id": str(prior["trace_id"]),
-            "provider": str(prior["provider"]),
-            "model": str(prior["model"]),
-        }
-        canonical_bytes = canonical_json_bytes(override_payload)
-        canonical_hash = sha256_hex(canonical_bytes)
+        Each escalation can be decided once. ``expected_target_entry_hash``
+        pins the decision to the exact ledger entry the reviewer signed.
+        """
         recorded_at = datetime.now(timezone.utc).isoformat()
         resolved_decision = (
             GateDecision.ALLOW.value if verdict == "APPROVE" else GateDecision.DENY.value
@@ -121,7 +105,58 @@ class GovernanceLedger:
 
         conn = self._connect()
         try:
+            # The state checks run inside the write lock, so two concurrent
+            # reviewers cannot both decide the same escalation.
             conn.execute("BEGIN IMMEDIATE;")
+            prior = conn.execute(
+                """
+                SELECT * FROM governance_ledger
+                WHERE proposal_id = ? AND record_type = 'PROPOSAL_DECISION'
+                ORDER BY seq DESC LIMIT 1;
+                """,
+                (proposal_id,),
+            ).fetchone()
+            if prior is None:
+                raise KeyError(f"Unknown proposal_id: {proposal_id}")
+            if str(prior["decision"]) != GateDecision.ESCALATE_HUMAN.value:
+                raise ValueError(
+                    f"Proposal {proposal_id} is in state '{prior['decision']}', not ESCALATE_HUMAN"
+                )
+            if (expected_target_entry_hash is not None
+                    and str(prior["entry_hash"]) != expected_target_entry_hash):
+                raise ValueError(
+                    f"Proposal {proposal_id} changed since the approval was signed"
+                )
+            already = conn.execute(
+                """
+                SELECT seq FROM governance_ledger
+                WHERE proposal_id = ? AND record_type = 'APPROVAL_OVERRIDE' AND seq > ?
+                LIMIT 1;
+                """,
+                (proposal_id, int(prior["seq"])),
+            ).fetchone()
+            if already is not None:
+                raise ValueError(
+                    f"Proposal {proposal_id} was already decided at ledger seq {already['seq']}"
+                )
+
+            override_payload = {
+                "record_type": LedgerRecordType.APPROVAL_OVERRIDE.value,
+                "target_proposal_id": proposal_id,
+                "target_entry_hash": str(prior["entry_hash"]),
+                "reviewer_id": reviewer_id,
+                "verdict": verdict,
+                "justification": justification,
+                "signature_hex": signature_hex,
+                "trace_id": str(prior["trace_id"]),
+                "provider": str(prior["provider"]),
+                "model": str(prior["model"]),
+            }
+            if reviewer_authenticated:
+                override_payload["reviewer_authenticated"] = True
+            canonical_bytes = canonical_json_bytes(override_payload)
+            canonical_hash = sha256_hex(canonical_bytes)
+
             row = conn.execute(
                 "SELECT seq, entry_hash FROM governance_ledger ORDER BY seq DESC LIMIT 1;"
             ).fetchone()
