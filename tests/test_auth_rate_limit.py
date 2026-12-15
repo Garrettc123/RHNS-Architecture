@@ -149,7 +149,7 @@ def test_invalid_max_clients_rejected(value):
 def test_health_and_root_stay_public():
     client = TestClient(api_main.app)
     assert client.get("/health").status_code == 200
-    assert client.get("/").json()["authentication"] == "bearer_token"
+    assert client.get("/").json()["authentication"] == "per_tenant_bearer_token"
 
 
 def test_run_is_rate_limited(monkeypatch):

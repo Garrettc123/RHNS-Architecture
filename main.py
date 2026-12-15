@@ -15,12 +15,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from audit.ledger import AuditLedger, SQLiteAuditLedger
 from audit.postgres_ledger import PostgresAuditLedger
 from security import (
-    MIN_API_TOKEN_BYTES,
-    RateLimiter,
+    Principal,
+    SQLiteRateLimiter,
+    authenticate,
     bearer_scheme,
-    bearer_token_is_valid,
+    configured_tenant_count,
     enforce_rate_limit,
-    require_bearer_token,
+    rate_limiter_from_env,
+    require_principal,
 )
 from symbolic.plan_verifier import verify_plan
 
@@ -43,7 +45,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-rate_limiter = RateLimiter.from_env()
+rate_limiter = rate_limiter_from_env()
 
 audit_database_url = os.getenv("RHNS_AUDIT_DATABASE_URL", "").strip()
 audit_database_path = os.getenv("RHNS_AUDIT_DB_PATH", "").strip()
@@ -82,7 +84,8 @@ def root() -> dict[str, Any]:
             "audit_storage": "postgres" if isinstance(ledger, PostgresAuditLedger) else "sqlite" if isinstance(ledger, SQLiteAuditLedger) else "in_memory",
             "plan_execution": False,
             "persistent_audit_storage": _storage_ready(),
-            "authentication_configured": len(os.getenv("RHNS_API_TOKEN", "").encode("utf-8")) >= MIN_API_TOKEN_BYTES,
+            "authentication_configured": configured_tenant_count() > 0,
+            "configured_tenants": configured_tenant_count(),
             "rate_limit_per_minute": int(rate_limiter.capacity),
         },
     }
@@ -115,8 +118,10 @@ def architecture() -> dict[str, Any]:
             "deterministic allowlist and side-effect policy checks",
             "structured violation reports",
             "hash-chained audit ledger",
-            "bearer-token authentication on /reason",
-            "per-process token-bucket rate limiting on /reason",
+            "per-tenant bearer-token authentication on /reason",
+            "SQLite-shared (single-host) token-bucket rate limiting on /reason"
+            if isinstance(rate_limiter, SQLiteRateLimiter)
+            else "per-process token-bucket rate limiting on /reason",
             "durable PostgreSQL audit storage" if isinstance(ledger, PostgresAuditLedger)
             else "SQLite persistent audit storage" if _storage_ready()
             else "in-memory or ephemeral audit storage",
@@ -126,13 +131,14 @@ def architecture() -> dict[str, Any]:
             "persistent memory or graph retrieval",
             "plan execution",
             *([] if _storage_ready() else ["persistent audit storage"]),
-            "cluster-wide rate limiting (limits are per process)",
+            "cluster-wide rate limiting across hosts"
+            + ("" if isinstance(rate_limiter, SQLiteRateLimiter) else " (limits are per process)"),
         ],
     }
 
 
-def _authorize(request: Request) -> None:
-    require_bearer_token(request)
+def _authorize(request: Request) -> Principal:
+    return require_principal(request)
 
 
 async def _read_bounded_json(request: Request) -> Any:
@@ -164,8 +170,8 @@ async def _read_bounded_json(request: Request) -> Any:
 
 @app.post("/reason", dependencies=[Security(bearer_scheme)])
 async def reason(request: Request) -> dict[str, Any]:
-    enforce_rate_limit(rate_limiter, request, authenticated=bearer_token_is_valid(request))
-    _authorize(request)
+    enforce_rate_limit(rate_limiter, request, principal=authenticate(request))
+    principal = _authorize(request)
     persistent_required = _persistence_required()
     storage_ready = _storage_ready()
     if persistent_required and not storage_ready:
@@ -184,6 +190,7 @@ async def reason(request: Request) -> dict[str, Any]:
             "symbolic.plan_verifier",
             "plan_verification",
             {
+                "tenant_id": principal.tenant_id,
                 "status": result.status,
                 "approved": result.approved,
                 "violation_rule_ids": [item.rule_id for item in result.violations],
@@ -201,6 +208,7 @@ async def reason(request: Request) -> dict[str, Any]:
 
     return {
         "system": "RHNS AI",
+        "tenant_id": principal.tenant_id,
         "verification": result.to_dict(),
         "approval_scope": "policy_validation_only_not_execution_authorization",
         "plan_summary": {
