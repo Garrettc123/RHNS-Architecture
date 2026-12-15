@@ -1,8 +1,8 @@
 # Minimal API runtime: no model downloads or external integrations required.
-fastapi==0.111.0
-uvicorn==0.30.1
-pydantic==2.7.1
-httpx==0.24.1
+fastapi==0.168.1
+uvicorn==0.57.0
+pydantic==2.14.4
+httpx==0.28.1
 # Ed25519 signatures for approval grants and audit checkpoints (imported lazily)
 cryptography>=42
 
