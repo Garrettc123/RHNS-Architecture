@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
 
+from audit.checkpoint import AnchorLog, CheckpointError, checkpoint_key_from_env, verify_against_checkpoint
 from audit.ledger import AuditLedger, SQLiteAuditLedger
 from audit.postgres_ledger import PostgresAuditLedger
 from security import (
@@ -54,6 +55,25 @@ ledger = (
     else SQLiteAuditLedger(audit_database_path) if audit_database_path
     else AuditLedger()
 )
+
+audit_anchor_path = os.getenv("RHNS_AUDIT_ANCHOR_PATH", "").strip()
+anchor_log = AnchorLog(audit_anchor_path) if audit_anchor_path else None
+
+
+def _anchor_status() -> str:
+    """'unconfigured', 'consistent' or 'inconsistent' against the last checkpoint."""
+    if anchor_log is None:
+        return "unconfigured"
+    key = checkpoint_key_from_env()
+    if key is None:
+        return "inconsistent"  # an anchor log that cannot be verified is not trusted
+    try:
+        last = anchor_log.latest()
+        if last is not None:
+            verify_against_checkpoint(ledger, last, key)
+    except (CheckpointError, KeyError, TypeError, ValueError):
+        return "inconsistent"
+    return "consistent"
 
 
 def _storage_ready() -> bool:
@@ -99,13 +119,16 @@ def health() -> dict[str, Any]:
         chain_valid = False
     persistent_required = _persistence_required()
     storage_ready = _storage_ready()
-    if not chain_valid or (persistent_required and not storage_ready):
+    anchor = _anchor_status()
+    if (not chain_valid or (persistent_required and not storage_ready)
+            or anchor == "inconsistent"):
         raise HTTPException(status_code=503, detail="RHNS audit subsystem is not ready.")
     return {
         "status": "healthy",
         "system": "RHNS AI",
         "audit_chain_valid": chain_valid,
         "persistent_audit": storage_ready,
+        "audit_anchor": anchor,
     }
 
 
@@ -118,6 +141,7 @@ def architecture() -> dict[str, Any]:
             "deterministic allowlist and side-effect policy checks",
             "structured violation reports",
             "hash-chained audit ledger",
+            "signed audit checkpoints with a linked anchor log (/audit/checkpoint)",
             "per-tenant bearer-token authentication on /reason",
             "SQLite-shared (single-host) token-bucket rate limiting on /reason"
             if isinstance(rate_limiter, SQLiteRateLimiter)
@@ -133,6 +157,7 @@ def architecture() -> dict[str, Any]:
             *([] if _storage_ready() else ["persistent audit storage"]),
             "cluster-wide rate limiting across hosts"
             + ("" if isinstance(rate_limiter, SQLiteRateLimiter) else " (limits are per process)"),
+            "off-host (WORM / transparency log) copy of audit checkpoints",
         ],
     }
 
@@ -184,7 +209,7 @@ async def reason(request: Request) -> dict[str, Any]:
 
     # Do not issue a decision if the existing audit history is already invalid.
     try:
-        if not ledger.verify_chain():
+        if not ledger.verify_chain() or _anchor_status() == "inconsistent":
             raise HTTPException(status_code=503, detail="Audit integrity check failed; request denied.")
         audit_entry = ledger.record(
             "symbolic.plan_verifier",
@@ -226,3 +251,28 @@ async def reason(request: Request) -> dict[str, Any]:
             "storage": "postgres" if isinstance(ledger, PostgresAuditLedger) else "sqlite" if isinstance(ledger, SQLiteAuditLedger) else "in_memory",
         },
     }
+
+
+@app.post("/audit/checkpoint", dependencies=[Security(bearer_scheme)])
+def audit_checkpoint(request: Request) -> dict[str, Any]:
+    """Sign the current audit head and append it to the anchor log.
+
+    Copy the returned checkpoint to storage the ledger operator cannot
+    rewrite; that external copy is what makes truncation detectable.
+    """
+    enforce_rate_limit(rate_limiter, request, principal=authenticate(request))
+    _authorize(request)
+    key = checkpoint_key_from_env()
+    if anchor_log is None or key is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Checkpoints are disabled: set RHNS_AUDIT_ANCHOR_PATH and "
+                   "RHNS_AUDIT_CHECKPOINT_KEY (at least 32 bytes).",
+        )
+    try:
+        checkpoint = anchor_log.append_checkpoint(ledger, key)
+    except CheckpointError as exc:
+        raise HTTPException(status_code=409, detail=f"Audit checkpoint refused: {exc}") from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="Audit storage unavailable.") from None
+    return {"checkpoint": checkpoint, "anchor_log_checkpoints": len(anchor_log.read())}

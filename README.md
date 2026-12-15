@@ -19,7 +19,13 @@ RHNS_AUDIT_DB_PATH=./data/audit.db uvicorn main:app --host 127.0.0.1 --port 8090
 uvicorn api.main:app --host 127.0.0.1 --port 8091
 ```
 
-Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60). The limit is per process. See `.env.example` for every setting.
+`RHNS_API_TOKEN` is a single token for tenant `default`. For several tenants, set `RHNS_API_TOKENS_FILE` to a JSON file `{"acme": "<token>", "globex": "<token>"}`. The tenant is taken from the token and returned as `tenant_id`.
+
+Both apps rate-limit each tenant (unauthenticated callers: each client host) with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60). Set `RHNS_RATE_LIMIT_DB` to share the limit across worker processes on one host; otherwise it is per process.
+
+Audit checkpoints: set `RHNS_AUDIT_CHECKPOINT_KEY` and `RHNS_AUDIT_ANCHOR_PATH`, then call `POST /audit/checkpoint`. After that, `/health` and `/reason` fail closed if the audit ledger is truncated or rewritten. For independent anchoring, copy each checkpoint to write-once storage.
+
+Governance approvals (`rhns_adapter`) need reviewer credentials in `RHNS_REVIEWER_KEYS_FILE` and an HMAC signature per decision (see `rhns_adapter/reviewer_auth.py`). See `.env.example` for every setting.
 
 ### Evaluation harness
 
@@ -37,7 +43,7 @@ python -m pytest tests/ -q
 # Optional, separate provider packages: requirements-integrations.txt
 ```
 
-For containerized diagnostics: `docker compose -f infra/docker-compose.yml up --build`. It binds `127.0.0.1:8090`, runs as a non-root user, and requires no external API keys. The built-in token auth and per-process rate limit are not a substitute for a gateway with TLS, cluster-wide limits and monitoring before you expose endpoints publicly.
+For containerized diagnostics: `docker compose -f infra/docker-compose.yml up --build`. It binds `127.0.0.1:8090`, runs as a non-root user, and requires no external API keys. The built-in per-tenant token auth and single-host rate limit are not a substitute for a gateway with TLS, cluster-wide limits and monitoring before you expose endpoints publicly.
 
 ### Release gates
 
