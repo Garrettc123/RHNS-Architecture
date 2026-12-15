@@ -45,6 +45,19 @@ class MemoryController:
             # bounded deque would silently drop the oldest slot. If that archive
             # fails, the new observation is rejected and the pending slots stay.
             self._archive_cold()
+            # Archive hot overflow before removal. A failed store write rejects
+            # the new observation instead of losing the oldest retained slot.
+            if self.working.capacity == 0:
+                self.episodic.record(action="evict_overflow_from_working",
+                    observation=str(content), outcome="archived",
+                    metadata={"source": source, "relevance": relevance})
+                return
+            while len(self.working.slots) >= self.working.capacity:
+                slot = self.working.slots[0]
+                self.episodic.record(action="evict_overflow_from_working",
+                    observation=str(slot.content), outcome="archived",
+                    metadata={"source": slot.source, "relevance": slot.relevance})
+                self.working.slots.popleft()
             self.working.push(content, relevance=relevance, source=source)
             self._archive_cold()
 
@@ -53,8 +66,8 @@ class MemoryController:
 
         A slot leaves working memory only once its episodic record has been
         written; on a failed write the unarchived slots stay and the error
-        propagates. Hot slots are scratch space and are not archived, so the
-        bounded deque still drops its oldest hot slot when full.
+        propagates. Hot slots remain scratch space until capacity requires
+        archival before eviction.
         """
         cold = [s for s in self.working.slots if s.relevance < self.EVICTION_THRESHOLD]
         if not cold:

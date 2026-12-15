@@ -16,13 +16,16 @@ class WorkingMemory:
         self.capacity = capacity
         self.slots: deque = deque(maxlen=capacity)
 
-    def push(self, content: Any, relevance: float = 1.0, source: str = "input"):
-        self.slots.append(WorkingMemorySlot(
-            content=content,
-            timestamp=time.time(),
-            relevance=relevance,
-            source=source
-        ))
+    def push(self, content: Any, relevance: float = 1.0, source: str = "input") -> List[WorkingMemorySlot]:
+        """Return displaced slots. Callers own any returned unarchived data."""
+        slot = WorkingMemorySlot(content, time.time(), relevance, source)
+        if self.capacity == 0:
+            return [slot]
+        displaced = []
+        while len(self.slots) >= self.capacity:
+            displaced.append(self.slots.popleft())
+        self.slots.append(slot)
+        return displaced
 
     def peek(self, n: int = 8) -> List[WorkingMemorySlot]:
         return list(self.slots)[-n:]
