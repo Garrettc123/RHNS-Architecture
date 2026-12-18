@@ -137,6 +137,8 @@ class Solver:
         while heap and steps < limit and len(found) < self.MAX_SOLUTIONS:
             cost, _, states, ops, move = heapq.heappop(heap)
             for name in move:
+                if steps >= limit:
+                    break
                 steps += 1
                 states = [apply_op(name, g) for g in states]
                 if any(g is None for g in states):
@@ -201,7 +203,7 @@ class Solver:
             for method, share in schedule:
                 allowance = min(env.budget - steps, int(env.budget * share))
                 if allowance <= 0:
-                    break
+                    continue  # skip this pass; total budget may remain for later shares
                 if method == "search":
                     found, used = self._search(pairs, allowance, env.max_depth, keep_going=True)
                     programs = [(["seq", list(ops)], cost) for ops, cost in found]

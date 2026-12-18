@@ -53,9 +53,15 @@ def _facts(value: Any, name: str) -> FrozenSet[str]:
 
 
 def _number(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite non-negative number")
-    return float(value)
+    try:
+        f = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite non-negative number") from exc
+    if not math.isfinite(f) or f < 0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return f
 
 
 def parse_problem(raw: Dict[str, Any]) -> Problem:
@@ -111,6 +117,8 @@ def simulate(p: Problem, plan: List[str]) -> Tuple[bool, str]:
             return False, f"step {i + 1} {op_id} lacks {sorted(missing)}"
         state = (state - op.removes) | op.adds
         cost += op.cost
+        if not math.isfinite(cost):
+            return False, f"step {i + 1} {op_id} produced non-finite cost"
         for n in p.never:
             if n <= state:
                 return False, f"step {i + 1} {op_id} violates {sorted(n)}"
@@ -142,7 +150,7 @@ def _regress(p: Problem, usable: List[Operator]):
                 kids.append(node)
             else:
                 nxt = _step(s, op)
-                if op.needs <= s and _ok(nxt, p):
+                if op.needs <= s and _ok(nxt, p) and len(pl) < MAX_ACTIONS:
                     return nxt, pl + [op.id], {"goal": fact, "via": op.id, "subgoals": kids}
         return None
 
@@ -174,7 +182,7 @@ def _uniform_cost(p: Problem, usable: List[Operator], max_states: int):
         if depth >= MAX_ACTIONS:
             continue
         for op in usable:
-            if op.needs <= state and cost + op.cost <= p.max_cost:
+            if op.needs <= state and math.isfinite(cost + op.cost) and cost + op.cost <= p.max_cost:
                 nxt = _step(state, op)
                 if best.get(nxt, math.inf) > depth + 1 and _ok(nxt, p):
                     heapq.heappush(heap, (cost + op.cost, depth + 1, next(tie), nxt, plan + (op.id,)))
@@ -210,7 +218,7 @@ def plan_goal(raw: Dict[str, Any], max_states: int = 20_000) -> Dict[str, Any]:
             return {**result, "reason": why, "method": method}
     ok, why = simulate(p, plan)
     by_id = {o.id: o for o in p.operators}
-    actions = [{"action_id": f"{i + 1}-{op}", "operation": by_id[op].operation, "target": by_id[op].target}
+    actions = [{"action_id": f"step-{i + 1}", "operation": by_id[op].operation, "target": by_id[op].target}
                for i, op in enumerate(plan)]
     if not ok:
         return {**result, "reason": f"simulator rejected the plan: {why}", "method": method}
