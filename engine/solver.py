@@ -20,7 +20,10 @@ import numpy as np
 
 from engine.ops import OP_NAMES, Grid, apply_op, layer, program_size, run_program
 from engine.policy import default_policy
+from engine.objects import pick_induce
+from engine.rules import atom_induce, halves_induce, induce, rel_induce
 from engine.skills import SkillLibrary
+from engine.tiles import tiles_induce
 
 
 @dataclass(frozen=True)
@@ -92,10 +95,12 @@ class Solver:
     EXTRA = 0.5  # share of spent steps reused to look for rival programs
     MAX_SOLUTIONS = 6
 
-    def __init__(self, policy=None, skills: Optional[SkillLibrary] = None, split: bool = True):
+    def __init__(self, policy=None, skills: Optional[SkillLibrary] = None, split: bool = True,
+                 rules: bool = True):
         self.policy = policy or default_policy()
         self.skills = skills
         self.split = split
+        self.rules = rules
         self.oversight = OversightAgent()
 
     # -- direct search -----------------------------------------------------
@@ -214,6 +219,13 @@ class Solver:
                 steps += used
                 if programs:
                     break
+            if not programs and self.rules:
+                # Last resort for same-shape tasks: learn each output cell from local evidence.
+                q = list(env.queries)
+                found = (induce(pairs, q) or rel_induce(pairs, q) or atom_induce(pairs, q)
+                         or halves_induce(pairs, q) or tiles_induce(pairs, q) or pick_induce(pairs, q))
+                trace.children.append(NodeTrace("learn a cell rule", "rules", bool(found), 0))
+                programs = [(program, 0.0) for program, _ in found]
 
         program, outputs, agreement = self._answer(programs, env.queries)
         verdict, reason = self.oversight.judge(env, program, agreement)
