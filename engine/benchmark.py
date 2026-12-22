@@ -117,7 +117,7 @@ def _system(name: str, tasks, budget: int, skills):
         lib = SkillLibrary()
         lib.skills = skills
     policy = UniformPolicy() if name == "no_policy" else NeuralPolicy()
-    solver = Solver(policy, lib, split=name != "no_split")
+    solver = Solver(policy, lib, split=name != "no_split", rules=name != "no_rules")
     if lib:  # benchmark tasks must not teach later benchmark tasks
         lib.record = lambda *a: None
     return [run_solver(solver, t, budget) for t in tasks]
@@ -146,7 +146,7 @@ def main() -> None:
             report[label] = {**rep, "learned": [list(s) for s in skills]}
             print(label, json.dumps(rep), flush=True)
         tasks = suite(a.seed, a.n)
-        names = ["repo_lats", "no_policy", "no_split", "no_skills", "full"]
+        names = ["repo_lats", "no_policy", "no_split", "no_rules", "no_skills", "full"]
         jobs = [(n, pool.submit(_system, n, tasks, a.budget, skills)) for n in names]
         for name, job in jobs:
             rows = job.result()
@@ -160,11 +160,14 @@ def main() -> None:
             report["arc_agi_1"] = {}
             for split in ("training", "evaluation"):
                 arc = list(load_arc(a.arc / split))
-                chunks = [pool.submit(_system, "no_skills", arc[i::8], a.budget, {}) for i in range(8)]
-                rows = [r for c in chunks for r in c.result()]
-                report["arc_agi_1"][split] = {**summarize(rows), "solved": sorted(r["id"] for r in rows if r["correct"])}
-                s = report["arc_agi_1"][split]
-                print(f"ARC-AGI-1 {split}: {s['correct']}/{s['n']} correct, {s['answered']} answered", flush=True)
+                report["arc_agi_1"][split] = {}
+                for system in ("no_rules", "no_skills"):
+                    chunks = [pool.submit(_system, system, arc[i::8], a.budget, {}) for i in range(8)]
+                    rows = [r for c in chunks for r in c.result()]
+                    s = {**summarize(rows), "solved": sorted(r["id"] for r in rows if r["correct"])}
+                    report["arc_agi_1"][split][system] = s
+                    print(f"ARC-AGI-1 {split} {system}: {s['correct']}/{s['n']} correct, "
+                          f"{s['answered']} answered", flush=True)
     if a.out:
         a.out.write_text(json.dumps(report, indent=1))
 
