@@ -224,5 +224,7 @@ def plan_goal(raw: Dict[str, Any], max_states: int = 20_000) -> Dict[str, Any]:
         return {**result, "reason": f"simulator rejected the plan: {why}", "method": method}
     if actions and not verify_plan({"goal": "; ".join(sorted(p.goal))[:1000], "actions": actions}).approved:
         return {**result, "reason": "policy gate rejected the plan", "method": method}
+    # action_id stays short and bounded for the gate; "operator" says which supplied operator each step uses.
+    steps = [{**a, "operator": op} for a, op in zip(actions, plan)]
     return {**result, "verdict": "APPROVED", "reason": "simulator and policy gate both passed",
-            "method": method, "cost": sum(by_id[op].cost for op in plan), "plan": actions, "goal_tree": tree}
+            "method": method, "cost": sum(by_id[op].cost for op in plan), "plan": steps, "goal_tree": tree}

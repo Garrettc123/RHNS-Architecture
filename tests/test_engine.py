@@ -202,7 +202,8 @@ def test_planner_falls_back_to_search_when_goal_by_goal_recursion_gets_stuck():
     }
     result = plan_goal(problem)
     assert result["verdict"] == "APPROVED" and result["method"] == "state_search"
-    assert [a["action_id"] for a in result["plan"]] == ["1-second", "2-first"]
+    assert [a["operator"] for a in result["plan"]] == ["second", "first"]
+    assert [a["action_id"] for a in result["plan"]] == ["step-1", "step-2"]
 
 
 def test_planner_backtracks_past_an_operator_that_breaks_a_constraint():
@@ -217,7 +218,7 @@ def test_planner_backtracks_past_an_operator_that_breaks_a_constraint():
     }
     result = plan_goal(problem)
     assert result["verdict"] == "APPROVED" and result["cost"] == 4
-    assert [a["action_id"] for a in result["plan"]] == ["1-slow1", "2-slow2"]
+    assert [a["operator"] for a in result["plan"]] == ["slow1", "slow2"]
 
 
 def test_planner_proves_when_no_permitted_plan_exists():

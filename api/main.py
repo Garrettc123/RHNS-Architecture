@@ -10,12 +10,13 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from search.lats_controller import LATSController
 from security import (
+    SCOPE_DIAGNOSTIC_RUN,
     BodySizeLimitMiddleware,
-    RateLimiter,
     bearer_scheme,
     bearer_token_is_valid,
     enforce_rate_limit,
-    require_bearer_token,
+    rate_limiter_from_env,
+    require_scope,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ app.add_middleware(
 )
 
 _controller = LATSController()
-rate_limiter = RateLimiter.from_env()
+rate_limiter = rate_limiter_from_env()
 
 
 def _guard(request: Request, cost: int = 1) -> None:
@@ -54,7 +55,7 @@ def _guard(request: Request, cost: int = 1) -> None:
     enforce_rate_limit(
         rate_limiter, request, cost, authenticated=bearer_token_is_valid(request)
     )
-    require_bearer_token(request)
+    require_scope(request, SCOPE_DIAGNOSTIC_RUN)
 
 
 # Documents the bearer requirement in OpenAPI; enforcement is _guard().

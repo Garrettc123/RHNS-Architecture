@@ -56,18 +56,21 @@ class AuditLedger:
 
     def __init__(self):
         self.entries: List[AuditEntry] = []
+        # Requests run in a threadpool: two appends must never read the same tip.
+        self._lock = threading.Lock()
 
     def record(self, module: str, event: str, payload: Any) -> AuditEntry:
-        prev_hash = self.entries[-1].hash if self.entries else self.GENESIS_HASH
-        entry = AuditEntry(
-            index=len(self.entries),
-            timestamp=time.time(),
-            module=module,
-            event=event,
-            payload=payload,
-            prev_hash=prev_hash,
-        )
-        self.entries.append(entry)
+        with self._lock:
+            prev_hash = self.entries[-1].hash if self.entries else self.GENESIS_HASH
+            entry = AuditEntry(
+                index=len(self.entries),
+                timestamp=time.time(),
+                module=module,
+                event=event,
+                payload=payload,
+                prev_hash=prev_hash,
+            )
+            self.entries.append(entry)
         return entry
 
     def verify_chain(self) -> bool:
