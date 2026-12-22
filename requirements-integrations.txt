@@ -1,7 +1,7 @@
 # Optional providers. These are not required by the read-only API.
 -r requirements.txt
-supabase==2.34.2
-langchain-openai==0.1.0
-langchain-core==0.1.35
-jsonschema==4.20.0
-python-dotenv==1.0.1
+supabase==2.34.3
+langchain-openai==1.8.11
+langchain-core==1.9.6
+jsonschema==4.26.0
+python-dotenv==1.2.4
