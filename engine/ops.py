@@ -173,6 +173,9 @@ def run_program(program: list, g: Grid) -> Optional[Grid]:
     g = run_ops(program[1], g)
     if g is None or kind == "seq":
         return g
+    if kind == "rule":
+        from engine.rules import run_rule  # local import: rules builds on this module
+        return run_rule(program[2], g)
     if kind != "split":
         raise ValueError(f"unknown program node {kind!r}")
     out = None
@@ -188,5 +191,7 @@ def run_program(program: list, g: Grid) -> Optional[Grid]:
 
 
 def program_size(program: list) -> int:
+    if program[0] == "rule":
+        return len(program[1]) + 1
     return len(program[1]) + (1 + sum(program_size(p) for p in program[2].values())
                               if program[0] == "split" else 0)

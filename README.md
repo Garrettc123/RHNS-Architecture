@@ -27,7 +27,7 @@ Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60): 
 
 ### Program search and goal planning engine
 
-`POST /engine/solve` finds a program that explains grid examples (ARC format) and answers the test inputs. `POST /engine/plan` builds a plan toward a goal from supplied operators and refuses operators the policy gate blocks. Both use the same token, rate limit and audit chain as `/reason`, return answers only after an independent replay check, and never execute anything. Measured: 96.2% on 420 held-out generated tasks and 1.75% on the ARC-AGI-1 public evaluation set, so it is **not** a general reasoner. See [docs/ENGINE.md](docs/ENGINE.md) for the method, ablations, limits and the command that reproduces every number.
+`POST /engine/solve` finds a program that explains grid examples (ARC format) and answers the test inputs. `POST /engine/plan` builds a plan toward a goal from supplied operators and refuses operators the policy gate blocks. Both use the same token, rate limit and audit chain as `/reason`, return answers only after an independent replay check, and never execute anything. Measured: 96.2% on 420 held-out generated tasks and 8.0% on the ARC-AGI-1 public evaluation set (up from 1.75% after adding learned rules), so it is **not** a general reasoner. See [docs/ENGINE.md](docs/ENGINE.md) for the method, ablations, limits and the command that reproduces every number.
 
 ### Evaluation harness
 

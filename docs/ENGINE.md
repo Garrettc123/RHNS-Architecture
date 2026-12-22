@@ -35,17 +35,39 @@ call fails with 503 if the chain does not verify before and after the write.
    results. Cells that a lower colour covers in the target are excluded from the
    higher colour's sub-goal, so a hidden cell can't make a correct sub-program
    look wrong.
-5. **Verification and voting.** Every program that fits is replayed on all
+5. **Learned rules.** If no program of operations fits, the solver tries to
+   learn the answer's structure directly from the examples. Each learner is
+   accepted only if it reproduces every example exactly. Each one also has
+   its own check against guessing:
+   - *Cell rules* (`engine/rules.py`): each output cell is looked up from facts
+     about the input cell, such as its colour, its neighbours, whether it is
+     enclosed, the first colour along each ray, its object's size, or its
+     position. The learner tries feature sets from simplest to richest,
+     including colour-relative ones. It also searches for the smallest set of
+     up to three single facts that decides every cell. A table is kept only
+     if it is consistent, if leaving out any one example never makes it
+     mispredict that example, and if it has seen every test cell's evidence.
+     If any test cell is new to it, there is no answer.
+   - *Two halves*: each output cell is decided by the matching cells of the
+     input's two halves (logical AND, OR, XOR and similar).
+   - *Tiles and scaling* (`engine/tiles.py`): the output is scaled-up cells,
+     fixed transforms of the input in each tile, or a self-similar copy.
+   - *Object picks* (`engine/objects.py`): the output is one object cut from
+     the input, chosen by one rule (largest, smallest, odd colour out, ...)
+     that picks exactly the output on every example.
+
+   Every learner variant that fits votes, with equal weight.
+6. **Verification and voting.** Every program that fits is replayed on all
    examples. Consistent programs vote on each test answer, weighted by their
    prior.
-6. **Oversight.** `OversightAgent` replays the winning program independently.
+7. **Oversight.** `OversightAgent` replays the winning program independently.
    - `APPROVED`: it reproduces every example and at least 60% of the vote
      agrees on the answer.
    - `FLAGGED`: it reproduces every example but consistent programs disagree.
    - `BLOCKED`: nothing fits within budget, or the replay fails.
 
    Only `APPROVED` answers are returned as answers.
-7. **Memory and skills.** Approved solutions are stored by task fingerprint and
+8. **Memory and skills.** Approved solutions are stored by task fingerprint and
    re-verified before reuse. Frequent 3–4 operation fragments are mined into
    skills, and a skill set is adopted only if it strictly improves a separate
    validation set. Otherwise it is rolled back. With `RHNS_MEMORY_DB_PATH` set,
@@ -95,8 +117,9 @@ training program contains a held-out run of three or more operations. Every
 | System | All | flat1 | flat2 | flat3 | flat4 | motif4 | split1 | split2 | Wrong answers | Mean steps |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Repository LATS (`reasoning/lats.py`, real generator, cell-match critic) | 39.3% | 100% | 98% | 50% | 20% | 7% | 0% | 0% | 1 | 919 |
-| Engine without learned prior | 51.9% | 100% | 87% | 32% | 12% | 0% | 100% | 33% | 0 | 1,275 |
+| Engine without learned prior | 52.1% | 100% | 88% | 32% | 12% | 0% | 100% | 33% | 0 | 1,275 |
 | Engine without decomposition | 68.8% | 100% | 100% | 97% | 92% | 93% | 0% | 0% | 2 | 722 |
+| Engine without learned rules | 96.2% | 100% | 100% | 97% | 92% | 85% | 100% | 100% | 3 | 313 |
 | Engine without skills | **96.2%** | 100% | 100% | 97% | 92% | 85% | 100% | 100% | 3 | 313 |
 | Full engine (with adopted skills) | 95.5% | 100% | 100% | 97% | 80% | 92% | 100% | 100% | 1 | 311 |
 
@@ -112,31 +135,43 @@ What this shows:
   every future task mix.
 - Wrong answers are rare: 0 to 3 per 420 tasks. Each is a program that fits every
   example and gives a wrong test answer, which no replay check can catch.
+- The learned rules change nothing here. Every generated task is a program of
+  the engine's own operations, which search already finds. The rules are for
+  tasks that aren't.
 
 ### ARC-AGI-1 public data (800 tasks, never trained on)
 
-The engine without skills, with the same 2,000-step budget and one attempt per task:
+These results use the engine without skills, the same 2,000-step budget, and one
+attempt per task. The learned rules were developed on the training split only.
+The evaluation split was scored once, after the design was fixed.
 
-| Split | Correct | Answered | Wrong answers |
+| Split | Without learned rules | With learned rules | Wrong answers (with rules) |
 | --- | --- | --- | --- |
-| Training (400, the easier set) | 37 (9.25%) | 39 | 2 |
-| Evaluation (400, the harder set) | **7 (1.75%)** | 7 | 0 |
+| Training (400, the easier set) | 37 (9.25%) | 83 (20.75%) | 4 of 87 answered |
+| Evaluation (400, the harder set) | 7 (1.75%) | **32 (8.0%)** | 2 of 34 answered |
+
+The rules solve 25 more evaluation puzzles and lose none that search solved
+before. On the evaluation split, 94% of the answers it gives are right, and it
+abstains on the other 366 puzzles.
 
 For scale, the 2020 Kaggle winner (icecuber, a hand-built program-search
 approach) scores 39% on the public evaluation set, and current frontier systems
-report more than 90% on ARC-AGI-1. **This engine is not competitive on ARC.** Its
-operation set is small and fixed, and most ARC tasks need object-level
-reasoning it does not have. Its useful property is that it almost never answers
-wrongly: it abstains instead.
+report more than 90% on ARC-AGI-1. **This engine is still not competitive on
+ARC.** Most of the puzzles it misses need reasoning about objects and how they
+relate: counting them, moving them, drawing between them. Neither the operation
+set nor the learners model that yet.
 
-The operation set was chosen by hand with ARC-style tasks in mind. The
-evaluation split is the fairer of the two numbers.
+The operation set and the learners were designed with ARC-style tasks in mind,
+and tuned on the training split. The evaluation split is the fairer of the two
+numbers.
 
 ## Limits
 
 - **The generated-task scores measure the engine on its own language.** They
   show that search, the prior and decomposition work together. They do not
   measure general reasoning.
+- A learned rule is a lookup table. It can only answer when every test cell's
+  evidence was seen in the examples, so it says nothing about inputs unlike them.
 - The learned prior sees grids up to 12 × 12 and falls back to uniform above that.
 - `APPROVED` means "fits every example and the consistent programs agree". It is
   not a guarantee that the test answer is right.
@@ -156,6 +191,9 @@ evaluation split is the fairer of the two numbers.
 | `engine/train.py` | Retrains the prior (needs `requirements-neural.txt`) |
 | `engine/tasks.py` | Task generator and held-out split |
 | `engine/solver.py` | Search, decomposition, voting, oversight |
+| `engine/rules.py` | Cell rules (feature tables, colour-relative rules, smallest sufficient evidence) and two-halves rules |
+| `engine/objects.py` | Object picks |
+| `engine/tiles.py` | Scaled cells, tiles and self-similar outputs |
 | `engine/skills.py` | Solution memory, skill mining, gated adoption |
 | `engine/goals.py` | Goal planner |
 | `engine/service.py` | Request validation and the shared solver used by the API |
