@@ -25,6 +25,10 @@ uvicorn api.main:app --host 127.0.0.1 --port 8091
 
 Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60): per process by default, or shared through `RHNS_RATE_LIMIT_BACKEND=sqlite|postgres`. For tenant-bound keys instead of the shared token, see `python -m tools.rhns_control new-credential --help`. See `.env.example` for every setting.
 
+### Program search and goal planning engine
+
+`POST /engine/solve` finds a program that explains grid examples (ARC format) and answers the test inputs. `POST /engine/plan` builds a plan toward a goal from supplied operators and refuses operators the policy gate blocks. Both use the same token, rate limit and audit chain as `/reason`, return answers only after an independent replay check, and never execute anything. Measured: 96.2% on 420 held-out generated tasks and 1.75% on the ARC-AGI-1 public evaluation set, so it is **not** a general reasoner. See [docs/ENGINE.md](docs/ENGINE.md) for the method, ablations, limits and the command that reproduces every number.
+
 ### Evaluation harness
 
 ```bash

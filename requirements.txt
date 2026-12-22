@@ -5,6 +5,7 @@ pydantic==2.14.4
 httpx==0.28.1
 # Ed25519 signatures for approval grants and audit checkpoints (imported lazily)
 cryptography>=42
+numpy>=1.26,<3
 
 # Durable audit backend for stateless hosts
 psycopg[binary]>=3.2,<4
