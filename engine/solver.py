@@ -280,8 +280,9 @@ class Solver:
     def _recall(self, env: TaskEnvelope, pairs) -> Optional[Ruling]:
         """A stored solution that replays on the examples and answers these queries.
 
-        Votes on a picture rule were counted on particular queries, so those
-        solutions are stored, and recalled, for the same queries only."""
+        Program search never looks at the queries, so its programs serve any. Picture
+        rules and learned rules were chosen with particular queries in view, so those
+        are stored, and recalled, for the same queries only."""
         for key in (env.fingerprint(), env.fingerprint(queries=True)):
             known = self.skills.recall(key) if self.skills else None
             if known is not None and verify(known["program"], pairs) \
@@ -315,7 +316,8 @@ class Solver:
 
         trace.solved, trace.steps = best.program is not None, steps
         if best.verdict == "APPROVED" and self.skills is not None and not recalled:
-            self.skills.record(env.fingerprint(queries=best.program[0] == "pictures"), best.program, best.programs,
+            searched = best.program[0] in ("seq", "split")
+            self.skills.record(env.fingerprint(queries=not searched), best.program, best.programs,
                                replace=True, rest=best.rest, fitting=best.fitting, hidden=best.hidden)
         return Result(
             best.verdict, best.reason, best.program if best.verdict != "BLOCKED" else None,

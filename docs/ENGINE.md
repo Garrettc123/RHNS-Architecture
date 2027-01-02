@@ -113,8 +113,9 @@ operations (default 100, at most 400, 0 to skip it).
 ### Memory and skills
 
 Approved solutions are stored by a fingerprint of the examples and re-verified before
-reuse. The vote behind a picture rule was counted on particular test inputs, so those
-solutions are reused for the same test inputs only.
+reuse. Picture rules and learned rules were chosen with particular test inputs in view,
+so those solutions are reused for the same test inputs only. Programs found by program
+search serve any.
 Frequent 3–4 operation fragments are mined into skills, and a skill set is adopted
 only if it strictly improves a separate validation set. Otherwise it is rolled back.
 With `RHNS_MEMORY_DB_PATH` set, both persist in the repository's tenant-scoped SQLite

@@ -359,6 +359,22 @@ def test_solver_falls_back_to_a_rule_and_oversight_replays_it():
         TaskEnvelope(train, (query,), budget=300)).verdict == "BLOCKED"
 
 
+def test_stored_rule_is_not_reused_for_another_query():
+    """Rules that can't answer a query are dropped before the vote, so the vote holds for that query only."""
+    train = ((grid([[1, 2, 1], [0, 1, 0], [1, 2, 2]]), grid([[1, 2, 1], [0, 1, 3], [1, 2, 2]])),
+             (grid([[0, 1, 0], [0, 0, 2], [0, 2, 0]]), grid([[0, 1, 3], [0, 3, 2], [3, 2, 3]])))
+    one, other = grid([[0, 2, 1], [2, 2, 1], [2, 2, 0]]), grid([[2, 1, 2], [1, 0, 0], [0, 0, 0]])
+
+    def ask(solver, query):
+        return solver.solve(TaskEnvelope(train, (query,), budget=1))
+    solver = Solver(UniformPolicy(), SkillLibrary(), split=False)
+    first = ask(solver, one)
+    assert first.verdict == "APPROVED" and first.program[0] == "rule"
+    assert ask(solver, other).verdict == ask(Solver(UniformPolicy(), split=False), other).verdict == "FLAGGED"
+    again = ask(solver, one)
+    assert [c.method for c in again.trace.children] == ["memory"] and again.outputs == first.outputs
+
+
 def test_tampered_rule_fails_independent_replay():
     train = [(grid(g), grid(_touch_two(g))) for g in RULE_INPUTS[:2]]
     program, _ = rules.induce(train, [grid(RULE_INPUTS[2])])[0]
