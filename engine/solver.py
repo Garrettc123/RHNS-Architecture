@@ -40,8 +40,12 @@ class TaskEnvelope:
     def fingerprint(self, queries: bool = False) -> str:
         """Identity of the examples, or of the examples and the queries together."""
         h = hashlib.sha256()
-        for g in [g for pair in self.train for g in pair] + (list(self.queries) if queries else []):
+        for g in (g for pair in self.train for g in pair):
             h.update(repr(g.shape).encode() + g.tobytes())
+        if queries:
+            h.update(b"queries")  # so this key never equals one of examples alone, even without queries
+            for g in self.queries:
+                h.update(repr(g.shape).encode() + g.tobytes())
         return h.hexdigest()
 
 

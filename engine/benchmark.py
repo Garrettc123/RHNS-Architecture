@@ -131,7 +131,7 @@ def _system(name: str, tasks, budget: int, skills, pictures: int = 100):
     policy = UniformPolicy() if name == "no_policy" else NeuralPolicy()
     solver = Solver(policy, lib, split=name != "no_split", rules=name != "search", pictures=name == "pictures")
     if lib:  # benchmark tasks must not teach later benchmark tasks
-        lib.record = lambda *a: None
+        lib.record = lambda *a, **k: None
     return [run_solver(solver, t, budget, pictures) for t in tasks]
 
 

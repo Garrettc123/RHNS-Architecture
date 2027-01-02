@@ -277,8 +277,8 @@ setting):
 | and learned rules (the previous version) | 32 | 2 of 34 |
 | and picture search | **141** | 12 of 137 |
 
-**For scale.** Published scores on the same public evaluation set, for systems that use no
-pretrained model:
+**For scale.** Published scores on the same public evaluation set, for solvers that search
+for a rule or learn from the puzzle at hand alone:
 
 | System | Score | Compute |
 | --- | --- | --- |

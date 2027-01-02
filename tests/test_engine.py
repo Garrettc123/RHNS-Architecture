@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 import main
 from audit.ledger import AuditLedger
-from engine import pieces, service
+from engine import benchmark, pieces, service
 from engine.goals import parse_problem, plan_goal, simulate
 from engine.ops import OP_NAMES, apply_op, run_program, to_grid
 from engine.policy import NeuralPolicy, UniformPolicy, applicable
@@ -432,3 +432,9 @@ def test_rule_answers_are_json_through_the_api(client):
     body = response.json()
     assert body["verdict"] == "APPROVED" and body["program"][0] == "rule"
     assert body["outputs"] == [_touch_two(RULE_INPUTS[2])]
+
+
+@pytest.mark.parametrize("system", ["no_policy", "no_split", "search", "rules", "skills", "pictures", "repo_lats"])
+def test_every_benchmark_system_runs(system):
+    rows = benchmark._system(system, benchmark.suite(5, 1, [("flat", 1)]), 400, {})
+    assert benchmark.summarize(rows)["correct"] == 1

@@ -245,6 +245,16 @@ def test_picture_solution_is_remembered_with_its_evidence_for_the_same_query_onl
     assert [c.method for c in ask(other).trace.children] == ["memory"]
 
 
+def test_picture_solution_stored_without_a_query_is_not_used_for_one(core):
+    train = ((rows("12", "12"), rows("21", "21")), (rows("3.", "3."), rows(".3", ".3")))
+    query = rows("12.", "..3", "4..")  # mirror it, or swap its first two columns? Nobody voted on that yet
+    solver = Solver(UniformPolicy(), SkillLibrary(), split=False, rules=False)
+    assert solver.solve(TaskEnvelope(train, (), budget=1)).verdict == "APPROVED"
+    asked = solver.solve(TaskEnvelope(train, (query,), budget=1))
+    fresh = Solver(UniformPolicy(), SkillLibrary(), split=False, rules=False).solve(TaskEnvelope(train, (query,), budget=1))
+    assert (asked.verdict, asked.agreement) == (fresh.verdict, fresh.agreement) and fresh.verdict == "FLAGGED"
+
+
 def test_stored_program_that_cannot_answer_a_new_query_is_replaced():
     train = ((rows("12"), rows("1.")),)
     library, env = SkillLibrary(), TaskEnvelope(train, (rows("22"),), budget=500)
