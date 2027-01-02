@@ -1,4 +1,4 @@
-"""Recursive solver: recall -> direct search -> split into sub-goals -> verify.
+"""Recursive solver: recall -> picture search -> program search and sub-goals -> learned rules -> verify.
 
 Search is best-first on -log p(program) under the operator prior (Levin tree
 search). Cost is counted in ``steps``: one step executes one op on every
@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from engine import pieces
 from engine.ops import OP_NAMES, Grid, apply_op, layer, program_size, run_program
 from engine.policy import default_policy
 from engine.objects import pick_induce
@@ -28,18 +29,19 @@ from engine.tiles import tiles_induce
 
 @dataclass(frozen=True)
 class TaskEnvelope:
-    """One request: example pairs, query inputs and a hard step budget."""
+    """One request: example pairs, query inputs and hard limits on compute."""
     train: Tuple[Tuple[Grid, Grid], ...]
     queries: Tuple[Grid, ...] = ()
-    budget: int = 2000
+    budget: int = 2000  # program search: operations tried on every example
+    pictures: int = 100  # picture search: million cell operations, about 0.5 s
     max_depth: int = 5
     min_agreement: float = 0.6
 
-    def fingerprint(self) -> str:
+    def fingerprint(self, queries: bool = False) -> str:
+        """Identity of the examples, or of the examples and the queries together."""
         h = hashlib.sha256()
-        for a, b in self.train:
-            for g in (a, b):
-                h.update(repr(g.shape).encode() + g.tobytes())
+        for g in [g for pair in self.train for g in pair] + (list(self.queries) if queries else []):
+            h.update(repr(g.shape).encode() + g.tobytes())
         return h.hexdigest()
 
 
@@ -64,9 +66,40 @@ class Result:
     budget: int
     consistent_programs: int
     trace: NodeTrace
+    hidden_examples: Optional[Tuple[int, int]] = None  # (predicted, tried) with each example hidden in turn
+    picture_budget: int = 0  # million cell operations the picture search was allowed; 0 if it did not run
+    guesses: List[List[Grid]] = field(default_factory=list)  # every distinct answer, best first; for benchmarks only
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        """The API response. Guesses that were not approved stay out of it."""
+        return {k: v for k, v in asdict(self).items() if k != "guesses"}
+
+
+@dataclass
+class Ruling:
+    """One way of explaining the examples, with oversight's verdict on it."""
+    verdict: str
+    reason: str
+    program: Optional[list]
+    guesses: List[List[Grid]]
+    agreement: float
+    programs: List[Tuple[list, float]]
+    rest: float
+    fitting: int
+    hidden: Optional[Tuple[int, int]]
+
+    def or_else(self, other: "Ruling") -> "Ruling":
+        """This ruling, unless a later method's has a better verdict. The loser's
+        different answers stay on as second choices."""
+        rank = ("BLOCKED", "FLAGGED", "APPROVED").index
+        keep = self.verdict != "BLOCKED" and rank(self.verdict) >= rank(other.verdict)
+        first, second = (self, other) if keep else (other, self)
+        first.guesses = first.guesses + [g for g in second.guesses if not any(_same(g, k) for k in first.guesses)]
+        return first
+
+
+def _nothing() -> Ruling:
+    return Ruling("BLOCKED", "nothing tried", None, [], 0.0, [], 0.0, 0, None)
 
 
 def verify(program: list, pairs: Sequence[Tuple[Grid, Grid]]) -> bool:
@@ -78,16 +111,24 @@ def verify(program: list, pairs: Sequence[Tuple[Grid, Grid]]) -> bool:
     return True
 
 
+def _same(a: Sequence[Grid], b: Sequence[Grid]) -> bool:
+    return len(a) == len(b) and all(np.array_equal(x, y) for x, y in zip(a, b))
+
+
 class OversightAgent:
     """Single writer of the final verdict."""
 
-    def judge(self, env: TaskEnvelope, program: Optional[list], agreement: float) -> Tuple[str, str]:
+    def judge(self, env: TaskEnvelope, program: Optional[list], agreement: float,
+              hidden: Optional[Tuple[int, int]] = None) -> Tuple[str, str]:
+        """``hidden``: (predicted, tried) when each example in turn was hidden from the learner."""
         if program is None:
             return "BLOCKED", "no program consistent with the examples within budget"
         if not verify(program, env.train):
             return "BLOCKED", "independent verification failed"
         if agreement < env.min_agreement:
             return "FLAGGED", "consistent programs disagree on the query"
+        if hidden is not None and (hidden[1] == 0 or 2 * hidden[0] < hidden[1]):
+            return "FLAGGED", f"the same search predicted only {hidden[0]} of {hidden[1]} examples hidden from it"
         return "APPROVED", "reproduces every example; consistent programs agree on the query"
 
 
@@ -96,11 +137,12 @@ class Solver:
     MAX_SOLUTIONS = 6
 
     def __init__(self, policy=None, skills: Optional[SkillLibrary] = None, split: bool = True,
-                 rules: bool = True):
+                 rules: bool = True, pictures: bool = True):
         self.policy = policy or default_policy()
         self.skills = skills
         self.split = split
         self.rules = rules
+        self.pictures = pictures
         self.oversight = OversightAgent()
 
     # -- direct search -----------------------------------------------------
@@ -190,56 +232,98 @@ class Solver:
         node.steps, node.solved = used, verify(program, pairs)
         return (program if node.solved else None), used
 
-    def solve(self, env: TaskEnvelope) -> Result:
-        pairs = list(env.train)
-        trace = NodeTrace("reproduce the example outputs", "root")
+    def _program(self, pairs, env: TaskEnvelope, trace: NodeTrace):
+        """Metacognitive schedule: a quick direct pass, then decomposition, then
+        the rest of the budget on a deeper direct pass."""
         programs: List[Tuple[list, float]] = []
         steps = 0
-        key = env.fingerprint()
+        schedule = [("search", 0.25), ("split", 0.35), ("search", 1.0)] if self.split else [("search", 1.0)]
+        for method, share in schedule:
+            allowance = min(env.budget - steps, int(env.budget * share))
+            if allowance <= 0:
+                continue  # skip this pass; total budget may remain for later shares
+            if method == "search":
+                found, used = self._search(pairs, allowance, env.max_depth, keep_going=True)
+                programs = [(["seq", list(ops)], cost) for ops, cost in found]
+                trace.children.append(NodeTrace("direct program", "search", bool(found), used))
+            else:
+                program, used = self._split(pairs, allowance, env.max_depth, trace)
+                programs = [(program, float(program_size(program)))] if program else []
+            steps += used
+            if programs:
+                break
+        return programs, steps
 
-        known = self.skills.recall(key) if self.skills else None
-        if known is not None and verify(known["program"], pairs):
+    def _learn(self, pairs, env: TaskEnvelope, trace: NodeTrace) -> List[Tuple[list, float]]:
+        """Learn each output cell from local evidence. Answers less often, and is rarely wrong."""
+        q = list(env.queries)
+        found = (induce(pairs, q) or rel_induce(pairs, q) or atom_induce(pairs, q)
+                 or halves_induce(pairs, q) or tiles_induce(pairs, q) or pick_induce(pairs, q))
+        trace.children.append(NodeTrace("learn a cell rule", "rules", bool(found), 0))
+        return [(program, 0.0) for program, _ in found]
+
+    def _rule_on(self, env: TaskEnvelope, programs, rest: float = 0.0, fitting: Optional[int] = None,
+                 hidden: Optional[Tuple[int, int]] = None) -> "Ruling":
+        """Vote, then ask oversight for the verdict."""
+        program, guesses, agreement = self._answer(programs, env.queries, rest)
+        verdict, reason = self.oversight.judge(env, program, agreement, hidden)
+        if verdict == "BLOCKED":
+            guesses = []  # nothing that fails the replay is worth a guess
+        return Ruling(verdict, reason, program, guesses, agreement, programs, rest, fitting or len(programs), hidden)
+
+    def _recall(self, env: TaskEnvelope, pairs) -> Optional[Ruling]:
+        """A stored solution that replays on the examples and answers these queries.
+
+        Votes on a picture rule were counted on particular queries, so those
+        solutions are stored, and recalled, for the same queries only."""
+        for key in (env.fingerprint(), env.fingerprint(queries=True)):
+            known = self.skills.recall(key) if self.skills else None
+            if known is not None and verify(known["program"], pairs) \
+                    and all(run_program(known["program"], q) is not None for q in env.queries):
+                hidden = known.get("hidden")
+                return self._rule_on(env, [(p, c) for p, c in known["candidates"]], known.get("rest", 0.0),
+                                     known.get("fitting"), tuple(hidden) if hidden else None)
+        return None
+
+    def solve(self, env: TaskEnvelope) -> Result:
+        """Try each way of explaining the examples in turn; stop at the first approved answer."""
+        pairs = list(env.train)
+        trace = NodeTrace("reproduce the example outputs", "root")
+        steps, drew = 0, False
+        best = self._recall(env, pairs)
+        recalled = best is not None
+        if recalled:
             trace.children.append(NodeTrace("recall a stored solution", "memory", True, 0))
-            programs = [(p, c) for p, c in known["candidates"]]
         else:
-            # Metacognitive schedule: a quick direct pass, then decomposition,
-            # then the rest of the budget on a deeper direct pass.
-            schedule = [("search", 0.25), ("split", 0.35), ("search", 1.0)] if self.split else [("search", 1.0)]
-            for method, share in schedule:
-                allowance = min(env.budget - steps, int(env.budget * share))
-                if allowance <= 0:
-                    continue  # skip this pass; total budget may remain for later shares
-                if method == "search":
-                    found, used = self._search(pairs, allowance, env.max_depth, keep_going=True)
-                    programs = [(["seq", list(ops)], cost) for ops, cost in found]
-                    trace.children.append(NodeTrace("direct program", "search", bool(found), used))
-                else:
-                    program, used = self._split(pairs, allowance, env.max_depth, trace)
-                    programs = [(program, float(program_size(program)))] if program else []
-                steps += used
-                if programs:
-                    break
-            if not programs and self.rules:
-                # Last resort for same-shape tasks: learn each output cell from local evidence.
-                q = list(env.queries)
-                found = (induce(pairs, q) or rel_induce(pairs, q) or atom_induce(pairs, q)
-                         or halves_induce(pairs, q) or tiles_induce(pairs, q) or pick_induce(pairs, q))
-                trace.children.append(NodeTrace("learn a cell rule", "rules", bool(found), 0))
-                programs = [(program, 0.0) for program, _ in found]
+            best = _nothing()
+            if self.pictures and env.pictures > 0 and pieces.available():
+                drew, shown = True, pieces.explain(pairs, list(env.queries), env.pictures)
+                trace.children.append(NodeTrace("explain with pictures", "pictures", bool(shown.programs), 0))
+                best = self._rule_on(env, [(p, -math.log(share)) for p, share in shown.programs if share > 0],
+                                     shown.rest, shown.fitting, shown.hidden)
+            if best.verdict != "APPROVED":
+                programs, steps = self._program(pairs, env, trace)
+                best = best.or_else(self._rule_on(env, programs))
+                if self.rules and not programs:
+                    best = best.or_else(self._rule_on(env, self._learn(pairs, env, trace)))
 
-        program, outputs, agreement = self._answer(programs, env.queries)
-        verdict, reason = self.oversight.judge(env, program, agreement)
-        trace.solved, trace.steps = program is not None, steps
-        if program is not None and self.skills is not None and known is None and verdict == "APPROVED":
-            self.skills.record(key, program, programs)
+        trace.solved, trace.steps = best.program is not None, steps
+        if best.verdict == "APPROVED" and self.skills is not None and not recalled:
+            self.skills.record(env.fingerprint(queries=best.program[0] == "pictures"), best.program, best.programs,
+                               replace=True, rest=best.rest, fitting=best.fitting, hidden=best.hidden)
         return Result(
-            verdict, reason, program if verdict != "BLOCKED" else None,
-            [o.tolist() for o in outputs] if verdict == "APPROVED" and outputs is not None else None,
-            round(agreement, 4), steps, env.budget, len(programs), trace)
+            best.verdict, best.reason, best.program if best.verdict != "BLOCKED" else None,
+            [o.tolist() for o in best.guesses[0]] if best.verdict == "APPROVED" and best.guesses else None,
+            round(best.agreement, 4), steps, env.budget, best.fitting, trace, best.hidden,
+            env.pictures if drew else 0, best.guesses)
 
     @staticmethod
-    def _answer(programs, queries):
-        """Weight each consistent program by its prior and vote on the query outputs."""
+    def _answer(programs, queries, rest: float = 0.0):
+        """Weight each consistent program by its prior and vote on the query outputs.
+
+        Returns (best program, its answers followed by the runners-up, share of
+        the vote behind the best). ``rest`` is the share held by programs that
+        are not listed."""
         votes: Dict[tuple, list] = {}
         total = 0.0
         best = min((c for _, c in programs), default=0.0)
@@ -252,8 +336,9 @@ class Solver:
             slot = votes.setdefault(tuple((o.shape, o.tobytes()) for o in outs), [0.0, program, outs])
             slot[0] += weight
         if not programs:
-            return None, None, 0.0
+            return None, [], 0.0
         if not votes:
-            return programs[0][0], None, 0.0
-        weight, program, outs = max(votes.values(), key=lambda v: v[0])
-        return program, outs, weight / total
+            return programs[0][0], [], 0.0
+        ranked = sorted(votes.values(), key=lambda v: -v[0])
+        weight, program, _ = ranked[0]
+        return program, [outs for _, _, outs in ranked], weight / total * (1.0 - rest)

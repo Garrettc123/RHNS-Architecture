@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 import main
 from audit.ledger import AuditLedger
-from engine import service
+from engine import pieces, service
 from engine.goals import parse_problem, plan_goal, simulate
 from engine.ops import OP_NAMES, apply_op, run_program, to_grid
 from engine.policy import NeuralPolicy, UniformPolicy, applicable
@@ -15,6 +15,12 @@ from memory.store import SQLiteMemoryStore
 
 TOKEN = "0123456789abcdef0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def no_picture_search(monkeypatch):
+    """These tests cover the Python engine. tests/test_pieces.py covers the picture search."""
+    monkeypatch.setattr(pieces, "available", lambda: False)
 
 
 def grid(rows):
@@ -97,8 +103,8 @@ def test_colour_layers_are_solved_as_separate_subgoals():
 def test_oversight_flags_when_consistent_programs_disagree():
     flip, rot = ["seq", ["flip_h"]], ["seq", ["rot180"]]
     q = grid([[1, 0], [0, 0]])
-    program, outputs, agreement = Solver._answer([(flip, 1.0), (rot, 1.0)], [q])
-    assert agreement == pytest.approx(0.5)
+    program, answers, agreement = Solver._answer([(flip, 1.0), (rot, 1.0)], [q])
+    assert agreement == pytest.approx(0.5) and len(answers) == 2
     env = TaskEnvelope(((grid([[1, 0], [1, 0]]), grid([[0, 1], [0, 1]])),), (q,))
     assert OversightAgent().judge(env, program, agreement)[0] == "FLAGGED"
 
@@ -387,6 +393,8 @@ def test_halves_rule_learns_a_logical_combination():
     q, want = pair([[1, 1], [0, 0]], [[1, 0], [1, 0]])
     found = rules.halves_induce([a, b, pair([[0, 0], [1, 1]], [[1, 0], [0, 1]])], [q])
     assert found and found[0][1][0].tolist() == want.tolist()
+    tiny = [(grid([[1, 0]]), grid([[1]])), (grid([[0, 1]]), grid([[0]]))]
+    assert rules.halves_induce(tiny, [grid([[1]])]) == []  # one column has no two halves
 
 
 def test_object_pick_cuts_out_the_largest_object():

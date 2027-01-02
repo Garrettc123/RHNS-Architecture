@@ -6,10 +6,11 @@ evidence: the cell's colour, its neighbours, whether it is enclosed, what it
 feature set, from simplest to richest, we build a lookup table from the
 examples and keep it only if:
 
-1. it is consistent (no feature value maps to two output colours),
-2. leaving out any one example, a table built from the rest predicts no cell
-   of the left-out example wrongly, and
-3. every cell of every test input has a feature value the table has seen.
+1. it is consistent (no feature value maps to two output colours), and
+2. every cell of every test input has a feature value the table has seen.
+
+(A consistent table can never contradict one built from fewer of the same
+examples, so a leave-one-out comparison would add nothing here.)
 
 Feature sets that pass vote on the answer. The rule is a program like any
 other: it is replayed on the examples before an answer is returned, and with
@@ -165,21 +166,6 @@ def apply(table: Dict[Key, int], g: Grid, names) -> Optional[Grid]:
     return np.array(out, dtype=np.int8).reshape(g.shape)
 
 
-def _holds_out(pairs, names) -> bool:
-    """Leave-one-out: a table from the other examples never mispredicts the left-out one."""
-    if len(pairs) < 2:
-        return True
-    for k in range(len(pairs)):
-        rest = learn([p for i, p in enumerate(pairs) if i != k], names)
-        if rest is None:
-            return False
-        a, b = pairs[k]
-        for key, v in zip(_keys(a, names), b.ravel().tolist()):
-            if key in rest and rest[key] != v:
-                return False
-    return True
-
-
 def induce(pairs: Sequence[Tuple[Grid, Grid]], queries: Sequence[Grid]):
     """Return [(program, outputs)] for every feature set that passes, simplest first."""
     if not pairs or any(a.shape != b.shape for a, b in pairs):
@@ -189,7 +175,7 @@ def induce(pairs: Sequence[Tuple[Grid, Grid]], queries: Sequence[Grid]):
     found = []
     for name, names in NAMES.items():
         table = learn(pairs, names)
-        if table is None or not _holds_out(pairs, names):
+        if table is None:
             continue
         outs = [apply(table, q, names) for q in queries]
         if any(o is None for o in outs):
@@ -320,30 +306,13 @@ def rel_apply(table: Dict[Key, set], g: Grid, names, mode: str = "strict") -> Op
     return np.array(out, dtype=np.int8).reshape(g.shape)
 
 
-def _rel_holds_out(pairs, names) -> bool:
-    if len(pairs) < 2:
-        return True
-    for k in range(len(pairs)):
-        rest = rel_learn([p for i, p in enumerate(pairs) if i != k], names)
-        if rest is None:
-            return False
-        a, b = pairs[k]
-        nbs, rays = _sources(a)
-        for key, c, v, nb, ray in zip(_rel_keys(a, names), a.ravel().tolist(), b.ravel().tolist(), nbs, rays):
-            if key in rest:
-                vals = {_act(x, c, nb, ray) for x in rest[key]}
-                if len(vals) == 1 and vals != {v}:
-                    return False
-    return True
-
-
 def rel_induce(pairs, queries):
     if not pairs or any(a.shape != b.shape for a, b in pairs) or all(np.array_equal(a, b) for a, b in pairs):
         return []
     found = []
     for name, names in REL_NAMES.items():
         table = rel_learn(pairs, names)
-        if table is None or not _rel_holds_out(pairs, names):
+        if table is None:
             continue
         for mode in ("strict",):
             outs = [rel_apply(table, q, names, mode) for q in queries]
@@ -358,9 +327,8 @@ def rel_induce(pairs, queries):
 # Smallest sufficient evidence. Each "atom" is one fact about a cell (its
 # colour, the colour of one neighbour, the first colour along one ray, ...).
 # We look for the smallest set of atoms, up to three, whose values decide the
-# output colour on every example, survive leave-one-out, and cover the test
-# inputs. Every minimal set that passes votes; the solver abstains when they
-# disagree.
+# output colour on every example and cover the test inputs. Every minimal set
+# that passes votes; the solver abstains when they disagree.
 
 ATOM_BASE = 1024
 MAX_ATOMS = 3
@@ -435,20 +403,6 @@ def atom_induce(pairs, queries, max_atoms: int = MAX_ATOMS):
                 preds.append(val)
             if len(preds) != len(qs):
                 continue
-            ok = True
-            for k in range(len(pairs)) if len(pairs) > 1 else ():
-                rest = [i for i in range(len(pairs)) if i != k]
-                part = _fit(np.concatenate([_atom_key(ex[i], names) for i in rest]),
-                            np.concatenate([outs[i] for i in rest]))
-                if part is None:
-                    ok = False
-                    break
-                hit, val = _lookup(part, _atom_key(ex[k], names))
-                if (val[hit] != outs[k][hit]).any():
-                    ok = False
-                    break
-            if not ok:
-                continue
             spec = {"features": "atoms", "atoms": list(names),
                     "table": [[int(k), int(v)] for k, v in zip(*fit)]}
             found.append((["rule", [], spec],
@@ -502,7 +456,7 @@ def halves_induce(pairs, queries):
         for q in queries:
             h, w = q.shape
             shape = (h, (w - (w % 2)) // 2) if how == "lr" else ((h - (h % 2)) // 2, w)
-            cut = _cut(q, how, *shape)
+            cut = _cut(q, how, *shape) if min(shape) >= 1 else None
             if cut is None or any(k not in table for k in zip(cut[0].ravel().tolist(), cut[1].ravel().tolist())):
                 outs = None
                 break

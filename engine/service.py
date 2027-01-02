@@ -21,6 +21,8 @@ MAX_PAIRS = 10
 MAX_QUERIES = 3
 MAX_BUDGET = 5000
 DEFAULT_BUDGET = 2000
+MAX_PICTURES = 400  # million cell operations for the picture search
+DEFAULT_PICTURES = 100
 
 _lock = threading.Lock()
 _solver: Optional[Solver] = None
@@ -40,8 +42,8 @@ def _shared_solver() -> Solver:
 
 
 def parse_solve(raw: Any) -> TaskEnvelope:
-    if not isinstance(raw, dict) or set(raw) - {"train", "test", "budget"}:
-        raise ValueError("body must be an object with train, optional test and optional budget")
+    if not isinstance(raw, dict) or set(raw) - {"train", "test", "budget", "pictures"}:
+        raise ValueError("body must be an object with train, optional test, optional budget and optional pictures")
     train = raw.get("train")
     if not isinstance(train, list) or not 1 <= len(train) <= MAX_PAIRS:
         raise ValueError(f"train must list 1-{MAX_PAIRS} example pairs")
@@ -56,7 +58,10 @@ def parse_solve(raw: Any) -> TaskEnvelope:
     budget = raw.get("budget", DEFAULT_BUDGET)
     if type(budget) is not int or not 1 <= budget <= MAX_BUDGET:
         raise ValueError(f"budget must be an integer from 1 to {MAX_BUDGET}")
-    return TaskEnvelope(tuple(pairs), tuple(to_grid(g) for g in test), budget)
+    pictures = raw.get("pictures", DEFAULT_PICTURES)
+    if type(pictures) is not int or not 0 <= pictures <= MAX_PICTURES:
+        raise ValueError(f"pictures must be an integer from 0 (skip the picture search) to {MAX_PICTURES}")
+    return TaskEnvelope(tuple(pairs), tuple(to_grid(g) for g in test), budget, pictures)
 
 
 def program_digest(program: Any) -> Optional[str]:

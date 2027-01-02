@@ -176,6 +176,9 @@ def run_program(program: list, g: Grid) -> Optional[Grid]:
     if kind == "rule":
         from engine.rules import run_rule  # local import: rules builds on this module
         return run_rule(program[2], g)
+    if kind == "pictures":
+        from engine.pieces import run_pictures
+        return run_pictures(program[2], g)
     if kind != "split":
         raise ValueError(f"unknown program node {kind!r}")
     out = None
@@ -193,5 +196,8 @@ def run_program(program: list, g: Grid) -> Optional[Grid]:
 def program_size(program: list) -> int:
     if program[0] == "rule":
         return len(program[1]) + 1
+    if program[0] == "pictures":
+        from engine.pieces import size
+        return size(program[2])
     return len(program[1]) + (1 + sum(program_size(p) for p in program[2].values())
                               if program[0] == "split" else 0)
