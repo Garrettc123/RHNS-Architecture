@@ -127,7 +127,9 @@ class OversightAgent:
             return "BLOCKED", "independent verification failed"
         if agreement < env.min_agreement:
             return "FLAGGED", "consistent programs disagree on the query"
-        if hidden is not None and (hidden[1] == 0 or 2 * hidden[0] < hidden[1]):
+        if hidden is not None and hidden[1] == 0:
+            return "FLAGGED", "one example is too few to test the search by hiding it"
+        if hidden is not None and 2 * hidden[0] < hidden[1]:
             return "FLAGGED", f"the same search predicted only {hidden[0]} of {hidden[1]} examples hidden from it"
         return "APPROVED", "reproduces every example; consistent programs agree on the query"
 

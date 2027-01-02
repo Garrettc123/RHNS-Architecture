@@ -93,7 +93,7 @@ def test_an_answer_the_search_cannot_reproduce_itself_is_not_approved(core):
     assert judge(env, program, 0.99, (1, 3))[0] == "FLAGGED"  # predicted too few hidden examples
     assert judge(env, program, 0.99, (0, 0))[0] == "FLAGGED"  # one example: nothing could be hidden
     lone = solve(train[:1], query)
-    assert lone.verdict != "APPROVED" and lone.outputs is None
+    assert lone.verdict == "FLAGGED" and lone.outputs is None and "one example" in lone.reason
 
 
 def test_methods_take_turns_and_the_best_verdict_wins(core):
@@ -191,19 +191,23 @@ def test_biggest_allowed_request_stays_within_its_limits(core):
     assert found["answers"][0]["grids"] == [flat[15].tolist()]
 
 
-def test_a_hidden_example_is_hidden_completely(core):
-    """The size of a hidden output must not help: with two colours in every visible input,
-    'twice as large' and 'as many times as there are colours' both fit, and only one is right."""
-    two, other, three = rows("12", "1."), rows("3.", "44"), rows("12", "3.")
-    train = [(two, core.render(["enlarge by colours"], two)), (other, core.render(["enlarge by colours"], other)),
-             (three, core.render(["enlarge by colours"], three))]
-    assert [b.shape for _, b in train] == [(4, 4), (4, 4), (6, 6)]
+@pytest.mark.parametrize("path, inputs", [
+    # Two colours in every visible input: "twice as large" and "as many times as there
+    # are colours" both fit, and only one is right for the hidden example.
+    (["enlarge by colours"], [("12", "1."), ("3.", "44"), ("12", "3.")]),
+    # Two outputs are one row of two cells. With the third hidden, "the last two cells" fits too.
+    (["bottom half"], [("..", "22", "22"), ("....", ".1.3", ".1.."), ("11", "31")]),
+])
+def test_a_hidden_example_is_hidden_completely(core, path, inputs):
+    """Not even the size of a hidden output may help: the count must be what you get
+    when the search never receives the example."""
+    train = [(g, core.render(path, g)) for g in (rows(*text) for text in inputs)]
+    assert len({b.shape for _, b in train}) == 2
     hits = 0
-    for k in range(3):  # what the search really predicts when it never receives example k
-        rest = train[:k] + train[k + 1:]
-        answers = core.search(rest, [train[k][0]], budget=20)["answers"]
+    for k in range(3):
+        answers = core.search(train[:k] + train[k + 1:], [train[k][0]], budget=20)["answers"]
         hits += bool(answers) and answers[0]["grids"][0] == train[k][1].tolist()
-    assert core.search(train, [two], budget=20, check=True)["hidden"][:2] == [hits, 3]
+    assert core.search(train, [train[0][0]], budget=20, check=True)["hidden"][:2] == [hits, 3]
 
 
 def test_core_survives_random_input_under_memory_checks(tmp_path):

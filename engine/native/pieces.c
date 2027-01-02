@@ -2416,35 +2416,60 @@ static const u8 *rd(const u8 *b, Img *o) { /* one grid: height, width, cells. 0 
   return b + 2 + n;
 }
 
+/* What the examples in view say about sizes: 0 if every grid keeps its size, else
+ * the one size their outputs share, else -1. It decides which operations are tried. */
+static int sizes(void) {
+  int keep = 1, one = 1;
+  const Img *o = &OUT[view[0]];
+  for (int u = 0; u < nview; u++) {
+    const Img *a = &CAN[view[u]], *b = &OUT[view[u]];
+    if (b->h != a->h || b->w != a->w) keep = 0;
+    if (b->h != o->h || b->w != o->w) one = 0;
+  }
+  return keep ? 0 : one ? o->h * 64 + o->w : -1;
+}
+static size_t draw(size_t base, int size, long budget) { /* all pictures, from scratch. Returns where they end in memory */
+  apos = base; oom = 0; work = 0; nst = 0;
+  memset(htab, 0, sizeof(int) << HBITS);
+  for (int c = 0; c <= MAXCOST; c++) bhead[c] = btail[c] = -1;
+  CSAME = !size;
+  WS = WG[!CSAME];
+  CH = CW = 0;
+  if (size > 0) set_window(size / 64, size % 64);
+  enumerate(budget);
+  oom = 0;
+  return apos;
+}
+
 /* in: number of examples, number of tests, then height, width, cells for each
  * example's input and output, then each test input. budget: cell operations to
  * spend on the search. check: also hide each example in turn and see whether
  * the others predict it. out: JSON. Returns its length, 0 on bad input. */
 int pieces_solve(const u8 *in, int budget_m, int check, char *out, int cap) {
   if (!ar && !pieces_setup(MEGA)) return 0;
-  apos = 0; oom = 0; work = 0; nst = 0;
-  memset(htab, 0, sizeof(int) << HBITS);
-  for (int c = 0; c <= MAXCOST; c++) bhead[c] = btail[c] = -1;
+  apos = 0; oom = 0;
   NT = in[0]; NQ = in[1]; NE = NT + NQ;
   if (NT < 1 || NQ < 1 || NE > MAXE) return 0;
   in += 2;
   for (int e = 0; e < NT; e++) { in = rd(in, &CAN[e]); in = rd(in, &OUT[e]); }
   for (int e = NT; e < NE; e++) in = rd(in, &CAN[e]);
   if (!in) return 0;
-  SAME = CSAME = 1;
-  int fixed = 1;
-  for (int e = 0; e < NT; e++) { if (OUT[e].h != CAN[e].h || OUT[e].w != CAN[e].w) SAME = CSAME = 0; if (OUT[e].h != OUT[0].h || OUT[e].w != OUT[0].w) fixed = 0; }
-  WS = WG[!CSAME];
-  CH = CW = 0;
-  if (fixed && !SAME) set_window(OUT[0].h, OUT[0].w);
-  enumerate((long)budget_m * 1000000L);
-  oom = 0;
-  size_t drawn = apos;
-  int hits = 0, tried = 0;
+  long budget = (long)budget_m * 1000000L;
+  size_t base = apos, drawn = 0;
+  int hits = 0, tried = 0, have = -2; /* have: the sizes that the pictures in memory were drawn for */
   double cvshare = 0;
-  if (check && NT > 1) for (int k = 0; k < NT; k++) { /* hide example k: nothing below may look at its output */
-    apos = drawn; oom = 0; nview = 0; nask = 1; ask[0] = k;
+  nview = NT;
+  for (int e = 0; e < NT; e++) view[e] = e;
+  int all = sizes();
+  /* Hide each example in turn: nothing here may look at its output. If the others
+   * say something else about sizes, they need pictures of their own; those go first. */
+  if (check && NT > 1) for (int own = 1; own >= 0; own--) for (int k = 0; k < NT; k++) {
+    nview = 0; nask = 1; ask[0] = k;
     for (int e = 0; e < NT; e++) if (e != k) view[nview++] = e;
+    int size = sizes();
+    if ((size != all) != own) continue;
+    if (size != have) drawn = draw(base, have = size, budget);
+    apos = drawn; oom = 0;
     tried++;
     pictures();
     oom = 0;
@@ -2458,10 +2483,11 @@ int pieces_solve(const u8 *in, int budget_m, int check, char *out, int cap) {
   nview = NT; nask = NQ;
   for (int e = 0; e < NT; e++) view[e] = e;
   for (int q = 0; q < NQ; q++) ask[q] = NT + q;
+  if (all != have) drawn = draw(base, all, budget);
   for (int pass = 0; pass < (GUIDE ? 2 : 1); pass++) { /* look again only if there is no rule, or only a long one */
     if (pass && nv && bestcost <= WEAK) break;
     apos = drawn; oom = 0;
-    if (pass) guided((long)budget_m * GUIDE * 10000L);
+    if (pass) guided(budget / 100 * GUIDE);
     oom = 0;
     pictures();
     oom = 0;

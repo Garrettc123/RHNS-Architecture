@@ -40,8 +40,8 @@ The idea: the output is assembled from pictures that can be drawn from the input
   holds in all examples, such as "nothing is ever erased" or "the output is
   symmetric".
 - **Test itself.** Each example is hidden in turn and the rules are learned again
-  from the others. Unless at least half of the hidden examples are predicted
-  exactly, the answer is not approved.
+  from the others, as if it had never been there. Unless at least half of the hidden
+  examples are predicted exactly, the answer is not approved.
 
 The library has no dependencies and no trained weights. Without a build of it the
 solver skips this method.
@@ -177,7 +177,7 @@ training program contains a held-out run of three or more operations. Every
 | Engine without learned rules | 96.2% | 100% | 100% | 97% | 92% | 85% | 100% | 100% | 3 | 313 |
 | Engine without skills | **96.2%** | 100% | 100% | 97% | 92% | 85% | 100% | 100% | 3 | 313 |
 | Engine with adopted skills | 95.5% | 100% | 100% | 97% | 80% | 92% | 100% | 100% | 1 | 311 |
-| Full engine, picture search first | 94.3% | 100% | 100% | 93% | 93% | 83% | 90% | 100% | 13 | 258 |
+| Full engine, picture search first | 94.5% | 100% | 100% | 95% | 93% | 83% | 90% | 100% | 12 | 259 |
 
 All rows but the last leave the picture search out.
 
@@ -194,7 +194,7 @@ What this shows:
 - Wrong answers are rare without the picture search: 0 to 3 per 420 tasks. Each is a
   program that fits every example and gives a wrong test answer, which no replay check
   can catch.
-- Trying the picture search first costs a little here: 94.3% instead of 96.2%, and 13
+- Trying the picture search first costs a little here: 94.5% instead of 96.2%, and 12
   wrong answers instead of 3. These tasks are written in program search's own language.
   On real puzzles the order pays off many times over (below).
 - The learned rules change nothing here. Every generated task is a program of
@@ -222,6 +222,14 @@ hidden output, and memory bugs on very large requests. The tables show the fixed
 The first scores were 142 and 165 of 400 at the two settings below; the fixed version
 gets 141 and 165. The ARC-AGI-1 evaluation set had also been scored for the two earlier
 versions of the engine (7 and 32 of 400).
+
+One more fix came after that. The search still chose which operations to try with the
+hidden output's size in view. On small random puzzles built to expose this, 43 of 1,200
+hidden examples came out differently than when the example is really removed, 42 of them
+in the engine's favour. Now all 1,200 come out the same. In the ARC sets it changed
+nothing: on all 400 ARC-AGI-1 evaluation puzzles the rules, answers and approvals at the
+standard setting are identical, and so are those of every puzzle the fix could affect at
+the deep setting and in the other sets.
 
 One of the 400 shares an example with a training puzzle. Six ARC-AGI-2 evaluation puzzles
 are also in the ARC-AGI-1 evaluation set.
@@ -281,8 +289,11 @@ pretrained model:
 | [CompressARC](https://arxiv.org/abs/2512.06104), a small network trained on each puzzle alone (2025) | 20% with two | about 20 minutes per puzzle on a desktop GPU |
 | [F3-AGI v4.0](https://arxiv.org/abs/2611.13325), rule search (2026) | 14.0% with one, 14.3% with two | 1.6 s per puzzle |
 
-We found no higher published score on this set for a system that searches for rules and
-trains nothing. That describes what we found, not a verified record. Networks trained on
+We found no higher published score on this set for a solver that searches for rules
+instead of using a trained model. That describes what we found, not a verified record.
+Program search here does contain a small trained network, but none of these puzzles was
+solved by program search: the picture search found 139 of the 141 (163 of the 165), the
+learned rules the other two, and neither has trained weights. Networks trained on
 ARC puzzles do a little better: [TRM](https://arxiv.org/abs/2510.04871), with 7 million
 parameters, reports 45%. Frontier AI models score
 [above 90%](https://arxiv.org/abs/2603.13372) on ARC-AGI-1, so this engine is far from the
