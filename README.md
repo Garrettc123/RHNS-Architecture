@@ -25,9 +25,15 @@ uvicorn api.main:app --host 127.0.0.1 --port 8091
 
 Both apps rate-limit per client with `RHNS_RATE_LIMIT_PER_MINUTE` (default 60): per process by default, or shared through `RHNS_RATE_LIMIT_BACKEND=sqlite|postgres`. For tenant-bound keys instead of the shared token, see `python -m tools.rhns_control new-credential --help`. See `.env.example` for every setting.
 
-### Program search and goal planning engine
+### Puzzle solving and goal planning engine
 
-`POST /engine/solve` finds a program that explains grid examples (ARC format) and answers the test inputs. `POST /engine/plan` builds a plan toward a goal from supplied operators and refuses operators the policy gate blocks. Both use the same token, rate limit and audit chain as `/reason`, return answers only after an independent replay check, and never execute anything. Measured: 96.2% on 420 held-out generated tasks and 1.75% on the ARC-AGI-1 public evaluation set, so it is **not** a general reasoner. See [docs/ENGINE.md](docs/ENGINE.md) for the method, ablations, limits and the command that reproduces every number.
+`POST /engine/solve` finds a rule that explains grid examples (ARC format) and answers the test inputs. `POST /engine/plan` builds a plan toward a goal from supplied operators and refuses operators the policy gate blocks. Both use the same token, rate limit and audit chain as `/reason`, return answers only after an independent replay check, and never execute anything.
+
+On the ARC-AGI-1 public evaluation set (400 puzzles it was not built on), its best guess is right on **35.3%**, in about 1.6 seconds per puzzle on one CPU core. Given ten times the search it reaches **41.3%**, or 44.3% with two guesses. The previous version scored 8.0%. It uses no language model. Program search contains a small trained network, but none of these answers came from it. When it approves an answer, the answer is right 9 times out of 10. We found no higher published score on this set for a solver that searches for rules instead of using a trained model (the 2020 Kaggle winner has 39%). On the much harder ARC-AGI-2 evaluation set it solves 3 of 120.
+
+Frontier AI models score above 90% on ARC-AGI-1, so this is a small, cheap and checkable solver, **not** a general reasoner. The scores are self-reported on public puzzles. See [docs/ENGINE.md](docs/ENGINE.md) for the method, how it was tested, the limits and the commands that reproduce every number.
+
+The strongest part is a C library. Build it once with `python -m engine.pieces build` (the Docker image does this for you). Without it the engine falls back to its Python methods and solves about 8%.
 
 ### Evaluation harness
 

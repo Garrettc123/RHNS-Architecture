@@ -43,10 +43,15 @@ class SkillLibrary:
     def recall(self, fingerprint: str) -> Optional[dict]:
         return self.solutions.get(fingerprint)
 
-    def record(self, fingerprint: str, program: list, candidates: list) -> None:
-        if fingerprint in self.solutions or len(self.solutions) >= self.max_solutions:
+    def record(self, fingerprint: str, program: list, candidates: list, replace: bool = False, **vote) -> None:
+        """Store an approved solution. ``replace`` overwrites one that no longer serves;
+        ``vote`` holds what else the verdict rested on, so that recall can report it."""
+        if fingerprint in self.solutions:
+            if not replace:
+                return
+        elif len(self.solutions) >= self.max_solutions:
             return
-        entry = {"program": program, "candidates": [[p, float(c)] for p, c in candidates]}
+        entry = {"program": program, "candidates": [[p, float(c)] for p, c in candidates], **vote}
         try:
             self._persist("engine.solution", fingerprint, "verified", entry)
         except Exception:

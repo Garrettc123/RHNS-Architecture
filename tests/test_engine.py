@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 import main
 from audit.ledger import AuditLedger
-from engine import service
+from engine import benchmark, pieces, service
 from engine.goals import parse_problem, plan_goal, simulate
 from engine.ops import OP_NAMES, apply_op, run_program, to_grid
 from engine.policy import NeuralPolicy, UniformPolicy, applicable
@@ -15,6 +15,12 @@ from memory.store import SQLiteMemoryStore
 
 TOKEN = "0123456789abcdef0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def no_picture_search(monkeypatch):
+    """These tests cover the Python engine. tests/test_pieces.py covers the picture search."""
+    monkeypatch.setattr(pieces, "available", lambda: False)
 
 
 def grid(rows):
@@ -97,8 +103,8 @@ def test_colour_layers_are_solved_as_separate_subgoals():
 def test_oversight_flags_when_consistent_programs_disagree():
     flip, rot = ["seq", ["flip_h"]], ["seq", ["rot180"]]
     q = grid([[1, 0], [0, 0]])
-    program, outputs, agreement = Solver._answer([(flip, 1.0), (rot, 1.0)], [q])
-    assert agreement == pytest.approx(0.5)
+    program, answers, agreement = Solver._answer([(flip, 1.0), (rot, 1.0)], [q])
+    assert agreement == pytest.approx(0.5) and len(answers) == 2
     env = TaskEnvelope(((grid([[1, 0], [1, 0]]), grid([[0, 1], [0, 1]])),), (q,))
     assert OversightAgent().judge(env, program, agreement)[0] == "FLAGGED"
 
@@ -304,3 +310,147 @@ def test_engine_refuses_to_answer_when_the_audit_chain_is_broken(client):
     client.post("/engine/plan", json=lead_problem(), headers=AUTH)
     main.ledger.entries[0].hash = "tampered"
     assert client.post("/engine/plan", json=lead_problem(), headers=AUTH).status_code == 503
+
+
+# ── learned rules (cell rules, halves, object picks, tiles) ─────────────────
+
+from engine import objects, rules, tiles  # noqa: E402
+
+
+def _touch_two(g):
+    """Background cells enclosed by other colours become 4; everything else stays."""
+    from engine.rules import _enclosed
+    g = np.array(g)
+    out = g.copy()
+    out[_enclosed(g)] = 4
+    return out.tolist()
+
+
+RULE_INPUTS = [[[1, 1, 1, 0, 0], [1, 0, 1, 0, 3], [1, 1, 1, 0, 0], [0, 0, 0, 0, 0]],
+               [[0, 2, 2, 2, 2], [0, 2, 0, 0, 2], [0, 2, 2, 2, 2], [3, 0, 0, 0, 0]],
+               [[3, 3, 3, 0], [3, 0, 3, 0], [3, 0, 3, 0], [3, 3, 3, 0], [0, 0, 0, 1]]]
+
+
+def test_cell_rule_is_learned_checked_and_replayed():
+    train = [(grid(g), grid(_touch_two(g))) for g in RULE_INPUTS[:2]]
+    query = grid(RULE_INPUTS[2])
+    found = rules.induce(train, [query])
+    assert found, "an enclosed-cell rule should explain these examples"
+    program, outs = found[0]
+    assert program[0] == "rule" and verify(program, train)
+    assert outs[0].tolist() == _touch_two(RULE_INPUTS[2])
+    assert run_program(program, query).tolist() == _touch_two(RULE_INPUTS[2])
+
+
+def test_cell_rule_abstains_on_unseen_evidence():
+    train = [(grid(g), grid(_touch_two(g))) for g in RULE_INPUTS[:2]]
+    unseen = grid([[7, 7, 7], [7, 0, 7], [7, 7, 7]])  # colour 7 never appears in the examples
+    assert rules.induce(train, [unseen]) == []
+
+
+def test_solver_falls_back_to_a_rule_and_oversight_replays_it():
+    train = tuple((grid(g), grid(_touch_two(g))) for g in RULE_INPUTS[:2])
+    query = grid(RULE_INPUTS[2])
+    result = Solver(UniformPolicy(), split=False).solve(TaskEnvelope(train, (query,), budget=300))
+    assert result.verdict == "APPROVED" and result.program[0] == "rule"
+    assert result.outputs == [_touch_two(RULE_INPUTS[2])]
+    assert any(c.method == "rules" and c.solved for c in result.trace.children)
+    assert Solver(UniformPolicy(), split=False, rules=False).solve(
+        TaskEnvelope(train, (query,), budget=300)).verdict == "BLOCKED"
+
+
+def test_stored_rule_is_not_reused_for_another_query():
+    """Rules that can't answer a query are dropped before the vote, so the vote holds for that query only."""
+    train = ((grid([[1, 2, 1], [0, 1, 0], [1, 2, 2]]), grid([[1, 2, 1], [0, 1, 3], [1, 2, 2]])),
+             (grid([[0, 1, 0], [0, 0, 2], [0, 2, 0]]), grid([[0, 1, 3], [0, 3, 2], [3, 2, 3]])))
+    one, other = grid([[0, 2, 1], [2, 2, 1], [2, 2, 0]]), grid([[2, 1, 2], [1, 0, 0], [0, 0, 0]])
+
+    def ask(solver, query):
+        return solver.solve(TaskEnvelope(train, (query,), budget=1))
+    solver = Solver(UniformPolicy(), SkillLibrary(), split=False)
+    first = ask(solver, one)
+    assert first.verdict == "APPROVED" and first.program[0] == "rule"
+    assert ask(solver, other).verdict == ask(Solver(UniformPolicy(), split=False), other).verdict == "FLAGGED"
+    again = ask(solver, one)
+    assert [c.method for c in again.trace.children] == ["memory"] and again.outputs == first.outputs
+
+
+def test_tampered_rule_fails_independent_replay():
+    train = [(grid(g), grid(_touch_two(g))) for g in RULE_INPUTS[:2]]
+    program, _ = rules.induce(train, [grid(RULE_INPUTS[2])])[0]
+    bad = ["rule", [], {**program[2], "table": [[k, 9] for k, _ in program[2]["table"]]}]
+    env = TaskEnvelope(tuple(train))
+    assert OversightAgent().judge(env, bad, 1.0)[0] == "BLOCKED"
+    with pytest.raises(ValueError):
+        run_program(["rule", [], {"features": "nonsense", "table": []}], grid(RULE_INPUTS[0]))
+
+
+def test_smallest_sufficient_evidence_learner():
+    # Output: cell becomes 3 where the cell to its left is 1, else stays.
+    def f(g):
+        g = np.array(g)
+        out = g.copy()
+        out[:, 1:][g[:, :-1] == 1] = 3
+        return out.tolist()
+    ins = [[[1, 0, 0], [0, 1, 0], [0, 0, 0]], [[0, 1, 0], [1, 0, 0], [0, 0, 1]], [[1, 0, 1], [0, 0, 0], [0, 1, 0]]]
+    train = [(grid(g), grid(f(g))) for g in ins[:2]]
+    found = rules.atom_induce(train, [grid(ins[2])])
+    assert found and all(verify(p, train) for p, _ in found)
+    assert found[0][1][0].tolist() == f(ins[2])
+
+
+def test_halves_rule_learns_a_logical_combination():
+    def pair(left, right):
+        sep = [[row_l + [5] + row_r for row_l, row_r in zip(left, right)]]
+        both = [[2 if a and b else 0 for a, b in zip(lr, rr)] for lr, rr in zip(left, right)]
+        return grid(sep[0]), grid(both)
+    a = pair([[1, 0], [1, 1]], [[1, 1], [0, 1]])
+    b = pair([[0, 1], [1, 0]], [[1, 1], [1, 1]])
+    q, want = pair([[1, 1], [0, 0]], [[1, 0], [1, 0]])
+    found = rules.halves_induce([a, b, pair([[0, 0], [1, 1]], [[1, 0], [0, 1]])], [q])
+    assert found and found[0][1][0].tolist() == want.tolist()
+    tiny = [(grid([[1, 0]]), grid([[1]])), (grid([[0, 1]]), grid([[0]]))]
+    assert rules.halves_induce(tiny, [grid([[1]])]) == []  # one column has no two halves
+
+
+def test_object_pick_cuts_out_the_largest_object():
+    def task(g, big):
+        return grid(g), grid(big)
+    a = task([[1, 1, 0, 0], [1, 1, 0, 2], [0, 0, 0, 0], [3, 0, 0, 0]], [[1, 1], [1, 1]])
+    b = task([[0, 0, 4, 0], [5, 0, 4, 0], [0, 0, 4, 0], [0, 6, 0, 0]], [[4], [4], [4]])
+    q = grid([[7, 0, 0], [0, 8, 8], [0, 8, 8]])
+    found = objects.pick_induce([a, b], [q])
+    assert found and any(o[0].tolist() == [[8, 8], [8, 8]] for _, o in found)
+    assert all(verify(p, [a, b]) for p, _ in found)
+
+
+def test_self_similar_tiles():
+    def kron(g):
+        g = np.array(g)
+        h, w = g.shape
+        out = np.zeros((h * h, w * w), dtype=int)
+        for i in range(h):
+            for j in range(w):
+                if g[i, j]:
+                    out[i * h:(i + 1) * h, j * w:(j + 1) * w] = g
+        return out.tolist()
+    ins = [[[1, 0], [0, 1]], [[2, 2], [0, 2]], [[0, 3], [3, 0]]]
+    train = [(grid(g), grid(kron(g))) for g in ins[:2]]
+    found = tiles.tiles_induce(train, [grid(ins[2])])
+    assert found and any(o[0].tolist() == kron(ins[2]) for _, o in found)
+
+
+def test_rule_answers_are_json_through_the_api(client):
+    train = [{"input": g, "output": _touch_two(g)} for g in RULE_INPUTS[:2]]
+    response = client.post("/engine/solve", json={"train": train, "test": [RULE_INPUTS[2]], "budget": 300},
+                           headers=AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["verdict"] == "APPROVED" and body["program"][0] == "rule"
+    assert body["outputs"] == [_touch_two(RULE_INPUTS[2])]
+
+
+@pytest.mark.parametrize("system", ["no_policy", "no_split", "search", "rules", "skills", "pictures", "repo_lats"])
+def test_every_benchmark_system_runs(system):
+    rows = benchmark._system(system, benchmark.suite(5, 1, [("flat", 1)]), 400, {})
+    assert benchmark.summarize(rows)["correct"] == 1
